@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 // ============================================================================
@@ -1177,6 +1178,7 @@ kernel void k_moe_router_topk(
     device int32_t*     top_ids [[buffer(2)]],
     device float*       top_w   [[buffer(3)]],
     constant float&     w_scale [[buffer(4)]],
+    constant uint&      top_k   [[buffer(5)]],
     uint b   [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
@@ -1185,7 +1187,7 @@ kernel void k_moe_router_topk(
     for (int j = 0; j < 4; ++j) { int e = tid * 4 + j; s[j] = scores[base + e]; id[j] = e; }
 
     int32_t out_ids[8]; float out_p[8];
-    for (int k = 0; k < 8; ++k) {
+    for (uint k = 0; k < top_k; ++k) {
         float best_s = s[0]; int best_e = id[0]; int best_j = 0;
         for (int j = 1; j < 4; ++j) {
             if (s[j] > best_s) { best_s = s[j]; best_e = id[j]; best_j = j; }
@@ -1197,9 +1199,9 @@ kernel void k_moe_router_topk(
     }
     if (tid == 0) {
         float sum = 1e-20f;
-        for (int k = 0; k < 8; ++k) sum += out_p[k];
+        for (uint k = 0; k < top_k; ++k) sum += out_p[k];
         float mult = w_scale / sum;
-        for (int k = 0; k < 8; ++k) {
+        for (uint k = 0; k < top_k; ++k) {
             top_ids[b * 8 + k] = out_ids[k];
             top_w[b * 8 + k] = out_p[k] * mult;
         }
@@ -1215,6 +1217,7 @@ struct MoeParams {
     uint D;
     uint FF;
     uint has_scale;
+    uint top_k;
     float situ_beta;
     float situ_lbeta;
 };
@@ -1303,7 +1306,7 @@ kernel void k_fused_moe_down_reduce_nvfp4(
 
     float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
 
-    for (uint k_idx = 0; k_idx < 8; ++k_idx) {
+    for (uint k_idx = 0; k_idx < p.top_k; ++k_idx) {
         const int32_t eid = top_ids[b * 8 + k_idx];
         const float w_mult = top_w[b * 8 + k_idx] * (p.has_scale ? W_scale[eid] : 1.0f);
         device const block_nvfp4* W_exp = W_down + uint64_t(eid) * exp_stride;
@@ -1382,7 +1385,7 @@ kernel void k_fused_moe_down_reduce_bf16(
     const uint FF4 = p.FF >> 2;
     float t0 = 0, t1 = 0, t2 = 0, t3 = 0;
 
-    for (uint k_idx = 0; k_idx < 8; ++k_idx) {
+    for (uint k_idx = 0; k_idx < p.top_k; ++k_idx) {
         const int32_t eid = top_ids[b * 8 + k_idx];
         const float w_mult = top_w[b * 8 + k_idx];
         device const uint16_t* W_exp = W_down + uint64_t(eid) * exp_stride;
