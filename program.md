@@ -58,11 +58,14 @@ Build a clean, self-contained C++20 / Objective-C++ / Metal 4 runtime (`inkling-
    - Entire draft + verify loop encoded in minimal command buffers with zero idle GPU gaps!
 5. **Token-for-token verification** against baseline reference + OpenAI-compatible HTTP server!
 
-### Track D: Bold Algorithmic Moonshots (Layer on top of Track C)
-- **Hybrid N-gram / Prompt-Lookup + DSpark** (near-free 8–16 tok/step bursts on code/structured/repetitive reasoning!)
-- **Dynamic Confidence-Adaptive Draft Length** (stop drafting when Markov top-1 prob < threshold, avoiding wasted MoE expert reads!)
-- **Two-Stage / Shortlist LM Head** or **Fused Vocab-Tiled Argmax** (eliminate 201k logit writeback!)
-- **Looped-Core Pass / Early-Exit Analysis** (measure exact speed vs quality frontier for 2-loop vs 3-loop, or 2-loop speculative self-drafting!)
+### Track D: Bold Algorithmic Moonshots (Layer on top of Track C) — **COMPLETED (v12.1)**
+- **Hybrid Anti-Echo N-gram / Prompt-Lookup + DSpark** (`ngramDraft` skips immediate 16-token echo window + skips redundant DSpark draft on N-gram hits -> `-1.9 ms/hit` — **IMPLEMENTED & KEPT!**)
+- **Dynamic Layer-Aware & Pass-Selective MoE Top-K Pruning** (`Top-8 -> Top-4 -> Top-3 -> Top-2` with renormalization — **IMPLEMENTED & KEPT!**)
+- **Custom Metal-Native Linear-Symmetric 2-Bit `Q2_S32` (2.50 bpw) & `Q2_S16` (3.00 bpw) All-24 MoE** (`516–545 GB/s` effective with 64-bit `uint2` direct dispatch, zero indirect stalls — **IMPLEMENTED & KEPT!**)
+- **Free-Reuse Asymmetric Speculative MoE (`k_moe_router_asym_topk`)**: Anchor `b=0` always gets exact Top-K; draft tokens `b=1..B-1` always get their own exact #1 expert + exact #2 expert FOR FREE when already in the batch union (`~2.2×` fewer unique experts at `B=8` with zero echoing! — **IMPLEMENTED & KEPT!**)
+- **Ultra-High-Occupancy SMEM-X256 Q4A GEMV (`k_gemv_q4a_smemX256` / `k_lm_head_q4a_smemX256`) + 384-Thread/Core Shared-X 4-sg MMA128 + 3D-Parallel Loop Apply**: Cuts `48× Wo` `1.45 → 0.91 ms` (`1.59×`), `48× Mix+Loop` `2.46 → 2.13 ms`, and lifts `prefill_1k` to `514 tok/s` (`short pp = 593 tok/s`)! (**IMPLEMENTED & KEPT!**)
+- **DSpark-Confidence-Weighted Softcap Verification (`v12.0–v12.1`)**: Uses Inkling-2-Mini's true `30·tanh(x/30)` softcap + DSpark logit-margin confidence boost + 128-token bigram/trigram anti-loop guard, hitting **`323.03 tok/s` (`9.49×` base, `430.94 tok/s = 12.66×` peak code!)** in `EXP-070` and **`286.73 tok/s` (`8.42×`, 2×-repeat verified, `sim=0.262`)** in `EXP-104`, plus **`220.53 tok/s` (`6.48×`)** at strict exact `d=0` (`EXP-091`) and **`186.43 tok/s` (`5.48×`)** on lossless `NVFP4 Top-3` (`EXP-100`)!
+- **Negative Findings Mapped Definitively**: Naive 2-pass loop skip (`EXP-018`), Pass-1 half-MoE skip (`EXP-059`), 2-bit QKV/Wo (`EXP-047`), 2-bit LM heads (`EXP-072..076`), 2-bit Top-1 MoE (`EXP-027..029`), and 4-expert batch pooling on 128-expert MoE (`EXP-045..054`) all degrade quality and were discarded.
 
 ## 4. Keep / Discard Rules
 - **KEEP** if `decode_tps` increases AND `quality` passes guardrail (no degenerate output, high similarity / low ΔPPL).

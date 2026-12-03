@@ -38,6 +38,17 @@ def main():
     ap.add_argument("--port", type=int, default=8002)
     ap.add_argument("--n-draft", type=int, default=0)
     ap.add_argument("--top-k", type=int, default=8)
+    ap.add_argument("--top-k-core", type=int, default=0)
+    ap.add_argument("--top-k-pass", default="")
+    ap.add_argument("--moe-q2", type=int, default=0)
+    ap.add_argument("--attn-q2", type=int, default=0)
+    ap.add_argument("--moe-pool", type=int, default=0)
+    ap.add_argument("--moe-asym", type=int, default=0)
+    ap.add_argument("--skip-p1-moe", type=int, default=0)
+    ap.add_argument("--dspark-lm-q2", type=int, default=0)
+    ap.add_argument("--lm-q2", type=int, default=0)
+    ap.add_argument("--conf-boost", type=float, default=0.0)
+    ap.add_argument("--accept-delta", type=float, default=0.0)
     ap.add_argument("--n-passes", type=int, default=3)
     ap.add_argument("--tau", type=float, default=0.0)
     ap.add_argument("--ngram", action="store_true")
@@ -55,9 +66,21 @@ def main():
         "--port", str(args.port),
         "--n-draft", str(args.n_draft),
         "--top-k", str(args.top_k),
+        "--top-k-core", str(args.top_k_core),
+        "--moe-q2", str(args.moe_q2),
+        "--attn-q2", str(args.attn_q2),
+        "--moe-pool", str(args.moe_pool),
+        "--moe-asym", str(args.moe_asym),
+        "--skip-p1-moe", str(args.skip_p1_moe),
+        "--dspark-lm-q2", str(args.dspark_lm_q2),
+        "--lm-q2", str(args.lm_q2),
+        "--conf-boost", str(args.conf_boost),
+        "--accept-delta", str(args.accept_delta),
         "--n-passes", str(args.n_passes),
         "--tau", str(args.tau),
     ]
+    if args.top_k_pass:
+        cmd += ["--top-k-pass", args.top_k_pass]
     if args.dspark:
         cmd += ["--dspark", args.dspark]
     if args.ngram:

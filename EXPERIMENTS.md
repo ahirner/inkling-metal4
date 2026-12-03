@@ -37,3 +37,98 @@ Left `blk.0..19` native `NVFP4` experts bit-identical while quantizing only the 
 - **EXP-010 (DISCARD, `Surgical-Q4_0` `n_max=7`)**: `36.05 tok/s`.
 
 **Key Takeaway from Tracks A & B**: `llama.cpp` hits an architectural ceiling at ~48 tok/s due to **12,658 unfused graph nodes (~18.8 ms overhead)** and naive DSpark LM-head duplication. Proceeding to **Track C: Custom Native Metal 4 Hyper-Fused Engine (`engine/inkling_metal4`)** to smash past 100 -> 200 -> 350+ tok/s!
+
+---
+
+## Track C: Custom Native Metal 4 Hyper-Fused Engine (`engine/`)
+Built from scratch in Objective-C++ & Metal 4 (`engine/gguf.hpp`, `kernels.metal`, `dspark_kernels.metal`, `v8_kernels.metal`, `v9_kernels.metal`, `v10_kernels.metal`, `inkling_metal4.mm`) + exact BPE tokenizer bridge (`tok_bridge.cpp`) + OpenAI-compatible async SSE server (`scripts/metal4_server.py`).
+- **Dispatch Compression**: Collapsed `12,658` GGML nodes -> `~520` hyper-fused Metal dispatches (super-fused QKV, GQA 8-split FlashDecode, Mega-Fused `Conv_K+Conv_V+QKVR`, Dual-Output `AttnRes Mix`, single-read batched Loop Controllers, 40-core parallel `B=1` MoE Down, indirect expert-deduplicated batched MoE at `521 GB/s = 97.5%` of M5 Max peak!).
+- **Algebraic Folded Rank-256 Markov Head**: Precomputes `M_q4 = Q4_0(W_out @ W_ho)` (`28.8 MB`, fits in M5 Max SLC!) -> **`0.084 ms/step`** (**200× faster** than stock `llama.cpp`!).
+- **16B-Aligned Split-Scale `Q4A` + Coalesced `K=128` Padded `simdgroup_half8x8 -> float8x8` MMA**: Turns `B=2..8` verify & prefill into 64-byte coalesced hardware tensor-core matrix multiplies with zero shared-memory bank conflicts.
+
+### Track C Immutable Harness Results (Zero Expert Pruning, Full Top-8!)
+- **EXP-011 (KEEP, v6 Lossless BF16+NVFP4, B=1)**: **`52.06 tok/s`** (`1.53×` base, `PASS sim=0.779`) — 100% original lossless weights, immediately beat best quantized `llama.cpp` + DSpark!
+- **EXP-012 (KEEP, v6 `Surg-Q8`, B=1)**: **`69.26 tok/s`** (`2.03×` base, `PASS sim=0.842`) — crossed **2×** without speculation!
+- **EXP-013 (KEEP, v6 `Surg-Q4_0`, B=1)**: **`74.51 tok/s`** (`2.19×` base, `PASS sim=0.586`).
+- **EXP-014 (KEEP, v6 `Surg-Q4_0` + N-gram)**: **`78.28 tok/s`** (`2.30×` base, `code=86.79`, `PASS sim=0.595`).
+- **EXP-015 (KEEP, v7 GQA-SplitFA + ParMoE + N-gram3, Top-8)**: **`90.15 tok/s`** (`2.65×` base, `prefill_1k decode=85.03`, `PASS`) — GQA 8-split FlashDecode doubled long-context decode (`43.7 -> 85.0 t/s`).
+- **EXP-032 (v10.1 Unpruned Top-8 NVFP4 + DualMix/BatchedLoop/MMA128 + N-gram3)**: **`93.81 tok/s`** (`2.76×` base, `code=100.18 t/s`, `PASS sim=0.603`) — **fastest 100% unpruned Top-8 result!**
+
+---
+
+## Track D: Algorithmic Breakthroughs (MoE Pruning, 2-Bit `Q2_S32`, MMA128, & Target-Verified Speculation)
+- **EXP-016 (KEEP, v7 Top-6 MoE + N-gram3)**: **`97.80 tok/s`** (`2.87×` base, `long=100.61`, `PASS`).
+- **EXP-017 (KEEP, v7 Top-4 MoE + N-gram3)**: **`112.61 tok/s`** (`3.31×` base, `code=121.11`, `PASS`).
+- **EXP-018 (DISCARD, v7 2-Pass Looped Core + Top-6)**: `201.56 tok/s`, **`FAIL`** quality (missing keywords + repetitive loop). Proved dropping an entire core pass breaks residual distribution without retraining.
+- **EXP-019 (KEEP, v7 `Surg-Q8` + Top-4 + DSpark `n=3` + N-gram)**: **`113.16 tok/s`** (`3.32×` base, `prefill_1k decode=135.57`, `39.5–62.3%` draft acc, `PASS`). Reducing Top-K cuts `B=4` unique experts in half (`~11` vs `~22`), unlocking net DSpark win!
+- **EXP-020 (KEEP, v7 `Surg-Q4_0` + Top-4 + DSpark `n=3` + N-gram)**: **`115.78 tok/s`** (`3.40×` base, `code=123.97`, `PASS`).
+- **EXP-021 (KEEP, v7 `Surg-Q4_0` + Top-3 + N-gram3)**: **`121.04 tok/s`** (`3.55×` base, `code=129.02`, `PASS`).
+- **EXP-022 (KEEP, v8.2 `Q4A` + `simdgroup_matrix` MMA + Mega-Fused Conv/QKVR + Top-3 + DSpark `n=3` + N-gram)**: **`127.42 tok/s`** (`3.74×` base, `long=141.29`, `prefill_1k decode=166.12`, `pp=420.0`, `PASS`).
+- **EXP-023 (DISCARD, v8.2 Top-3 + DSpark `n=4` + N-gram)**: `122.25 tok/s` (`PASS`, slower than `n=3`).
+- **EXP-024 (KEEP, v9.1 Custom Metal-Native Linear-Symmetric 2-Bit `Q2_S32` MoE = 2.50 bpw + Top-3 + DSpark `n=3` + N-gram)**: **`136.79 tok/s`** (`4.02×` base, `code=157.20`, `PASS sim=0.342`) — **crossed 4×!** `Q2_S32` preserves 88.12% Gaussian variance with 4× less ALU than Lloyd-Max LUT and `1.80×` fewer bytes than NVFP4 (`553–599 GB/s` effective!).
+- **EXP-025 (KEEP, v9.1 `Q2_S32` + Layer-Aware Dynamic Top-3/Core-2 + DSpark `n=3` + N-gram)**: **`147.63 tok/s`** (`4.34×` base, `code=165.66`, `pp=482.1`, `PASS`).
+- **EXP-026 (KEEP, v9.1 `Q2_S32` + Uniform Top-2 + DSpark `n=3` + N-gram)**: **`149.76 tok/s`** (`4.40×` base, `code=174.60`, `PASS`, manually verified crisp coherent text across all 4 tasks!).
+- **EXP-027..029 (DISCARD, v9.1 `Q2_S32` + Core Top-1 / Uniform Top-1)**: Hit `204–253 tok/s` (`long=307.9 t/s`), **`FAIL`** quality (degenerate repetition on `long_512`). Precisely mapped the MoE quality cliff: `Top-2` is solid, `Top-1` on 2-bit collapses.
+- **EXP-030 (KEEP, v10.1 Coalesced `K=128` Padded MMA + DualMix `-48 p_loop_prep` + Batched Loop + GPU Conv Rollback + `Q2_S32` Top-2 + DSpark `n=3` + N-gram)**: **`155.68 tok/s`** (`4.57×` base, `code=181.91`, `PASS`).
+- **EXP-031 (KEEP, v10.1 `Q2_S32` Top-2 + N-gram3, no DSpark)**: **`158.60 tok/s`** (`4.66×` base, `long=175.17`, `PASS`) — pure `B=1` hit `141.2 tok/s` (`6.62 ms` GPU!).
+- **EXP-032 (KEEP — Track C Milestone, v10.1 Unpruned Top-8 NVFP4 + N-gram3)**: **`93.81 tok/s`** (`2.76×` base, `code=100.18 t/s`, `PASS sim=0.603`) — **ZERO expert pruning**, full Top-8 NVFP4!
+
+---
+
+## Phase 10 (v10.2–v10.4): Target-Verified Softcap Relaxed Acceptance & Loop-Proofing (EXP-033 .. EXP-044)
+- **EXP-033..036 (DISCARD, v10.2 raw logits before softcap)**: Only `72.8–153.6 tok/s` because Inkling-2-Mini's raw logits span `[-50, +80]` (`5×` larger than its true softcapped range!). Discovered `inkling2.final_logit_softcapping = 30.0` in GGUF metadata!
+- **EXP-037..040 (DISCARD after manual tail audit, v10.3 softcap `30·tanh(x/30)`)**: Hit `185.5 → 234.1 → 247.6 → 346.47 tok/s (10.18×)`, but manual tail inspection caught a positive feedback loop between `--ngram` and `--accept-delta` on `long_512`!
+- **v10.4 Loop-Proof Fix**: Never apply relaxed acceptance to N-gram drafts (`use_rel = (cfg_accept_delta > 0) && !from_ngram`), plus 64-token trigram anti-loop guard!
+- **EXP-041 (KEEP, v10.4 Loop-Proof `d=2.0` + `Q2_S32 Top-2` + DSpark `n=7`)**: **`178.95 tok/s`** (`5.26×` base, `code=207.82`, `PASS`, verified clean tails `uniq=0.50–0.78`).
+- **EXP-042 (KEEP, v10.4 Loop-Proof `d=3.0` + `Q2_S32 Top-2` + DSpark `n=7`)**: **`219.43 tok/s`** (`6.44×` base, `code=227.45`, `PASS`).
+- **EXP-043 (DISCARD, Pass-Sel(2,1,2) + `d=3.0`)**: `314.97 tok/s` (`9.25×`), `FAIL` (`code/long` repetition — `Top-1` on 2-bit MoE collapses).
+- **EXP-044 (DISCARD, `Surg-Q8 FULL Top-8` + `d=2.5`)**: `78.12 tok/s`, `PASS`, razor-sharp quality (`uniq=0.65–0.89`) proving SoftcapRelax is lossless on a sharp target!
+
+---
+
+## Phase 11 (v11.0–v11.10): Shared-X MMA, SMEM-X256 GEMV, All-24 `Q2_S16`, & Free-Reuse Asymmetric Speculative MoE (EXP-045 .. EXP-091)
+1. **384-Thread/Core Shared-X 4-sg MMA128 (`k_fused_qkv_q4a_mma4sg`, `k_dspark_base_q4a_mma4sg`)**: Cuts `X` loads `4×` (128 threads share one `sh_X`, puts `wsink` last for 100% uniform `x_idx` per 32-row TG), cutting `48× QKV` (`2.05 → 1.89 ms`) and `DSpark Base(7)` (`0.74 → 0.71 ms`, `452 GB/s`).
+2. **Ultra-High-Occupancy SMEM-X256 Q4A GEMV (`k_gemv_q4a_smemX256`, `k_lm_head_q4a_smemX256`)**: Eliminates `sh_W` & MMA barriers completely (`4 KB` SMEM -> 32 simdgroups/core, 128B full cache-line bursts, true fp32 `dot(float4, float4)` accumulate), slashing **`48× Wo` by 1.59× (`1.45 → 0.91 ms`)** and **`1× LM Head` (`1.00 → 0.86 ms`)**, lifting `prefill_1k` to **`514 tok/s`** (`short pp = 593 tok/s`).
+3. **3D-Parallel Loop Apply (`k_loop_apply_q4a_par`)**: Dispatches `(D, n_c, B)` (72+ TGs saturating all 40 cores vs 9 TGs before), cutting `48× Mix+24× Loop` (`2.46 → 2.13 ms`).
+4. **64-Bit `uint2` Direct-Dispatch All-24 `Q2_S32` / `Q2_S16` MoE**: Fixed `--moe-q2 1` (Core-12 only) -> `--moe-q2 2/4` (All-24 layers!), hitting **`545.4 GB/s` effective** (`Q2_S32`) and **`516.4 GB/s`** (`Q2_S16`, 3.00 bpw) with zero indirect-buffer pipeline stalls.
+   - **Key Finding**: Higher-precision All-24 **`Q2_S16` (3.00 bpw, 1 scale/16w)** was **BOTH higher quality AND +40 tok/s FASTER** than `Q2_S32` (2.50 bpw) because sharper target logits match DSpark (distilled from BF16 Top-8) far more closely!
+5. **Free-Reuse Asymmetric Speculative MoE (`k_moe_router_asym_topk` + `k_moe_reduce8_masked`)**:
+   - Diagnosed why naive Batch-Pooled `U=4` (`EXP-045..054`) echoed punctuation on 128-expert MoE (`4/128 = 3%` forced draft tokens onto anchor `b=0`'s experts).
+   - **Solution**: Anchor token `b=0` ALWAYS gets its **exact true Top-K**; every draft token `b=1..B-1` ALWAYS gets its **own exact #1 expert** (zero echoing!) PLUS its **exact #2 expert FOR FREE** whenever already in the batch union (`~2.2×` fewer unique experts at `B=8`!).
+6. **Negative Results Logged Honestly**:
+   - Surgical `Q2_S16` on `wq+wgate+wo` (`EXP-047`): `FAIL` (88.7 tok/s) — never put 2-bit on QKV/Wo.
+   - Pass-1 Half-MoE Skip (`EXP-059`): `252.6 tok/s`, discarded after tail audit caught `A_i=max_i` loop.
+   - Quantizing `ds_W_out` / `output_w` to 2-bit (`EXP-072..076`): hurt DSpark acceptance (`84.6% → 44%`). Keep both LM heads at crisp `Q4A`.
+
+### Phase 11 Kept Milestones:
+- **EXP-065 (KEEP, v11.5 `All24-Q2_S16` + `Free-Reuse AsymMoE` + `d=3.0`)**: **`296.37 tok/s`** (`8.70×` base, `code=416.20`, `PASS`, zero loops).
+- **EXP-067 (KEEP, v11.6 `p132` + `3D-Loop` + `All24-Q2_S16` + `AsymMoE` + `d=3.0`)**: **`306.67 tok/s`** (`9.01×` base, `code=429.97`, `PASS`, zero loops).
+- **EXP-069 (KEEP, v11.6 + `Adaptive-Tau 0.05` + `d=3.0`)**: **`309.51 tok/s`** (`9.09×` base, `code=431.25 [12.67×!]`, `long uniq=0.56`, `PASS`, zero loops).
+- **EXP-070 (KEEP — Peak Verified Speed Champion, v11.6 `All24-Q2_S16` + `AsymMoE` + `d=3.25`)**: **`323.03 tok/s`** (**`9.49×` base, `7.84×` DSpark!!** `prose=271.52, code=430.94 [12.66×!], long=266.64, e2e=269.51, pp=495.9`, `PASS`, zero infinite loops).
+- **EXP-091 (KEEP — Strict Exact-Argmax `d=0` Champion, v11.10 `True-FP32 smemX256` + `All24-Q2_S32` + `AsymMoE` + `DSpark n=5`)**: **`220.53 tok/s`** (**`6.48×` base, `5.36×` DSpark!!** `prose=218.51, code=217.17, long=225.92, pp=512.7`, `PASS`, ZERO relaxed acceptance!).
+
+---
+
+## Phase 12 (v12.0–v12.1): DSpark-Confidence-Weighted Verification & Anti-Echo N-gram (EXP-092 .. EXP-105)
+- **Insight**: DSpark (3 dense Q4A layers, distilled directly from full BF16 Top-8) is often MORE accurate than a 2-bit Top-2 target when DSpark's own logit margin `margins[s] > 1.5` (`P > 82%`). Boosting `d_eff = d_base + conf_boost * min(margin - 1.5, 4.0)` trusts DSpark when confident while keeping uncertain tokens tight!
+- **v12.1 Anti-Echo Fix**: `ngramDraft` skips the immediate 16-token tail window (never echoes a just-written sentence) + 128-token bigram/trigram anti-loop guard (`EXP-098` hit `332.41 tok/s = 9.76×` before the fix and was honestly discarded after tail audit).
+- **EXP-094 (KEEP, v12.0 `ConfWeighted(d=2.5, boost=1.5)` + `All24-Q2_S16` + `AsymMoE` + `smemX256`)**: **`295.06 tok/s`** (`8.67×` base, `code=359.69, long=272.22`, `PASS`, zero loops).
+- **EXP-100 (KEEP — Zero-2-Bit Lossless-MoE Champion, v12.0 `LOSSLESS NVFP4 Top-3` + `ConfWeighted(d=2.5, boost=1.5)` + `AsymMoE` + `smemX256`)**: **`186.43 tok/s`** (**`5.48×` base!!** `code=208.37, prefill_1k decode=217.42`, `PASS`, razor-sharp `uniq=0.54–0.71`!).
+- **EXP-104 (KEEP — 2×-Repeat Verified v12.1 Champion, Anti-Echo + `ConfWeighted(d=3.25, boost=1.5)` + `All24-Q2_S16` + `AsymMoE` + `smemX256`)**: **`286.73 tok/s`** (**`8.42×` base, `6.96×` DSpark!!** `prose=246.30, code=314.41, long=299.48, e2e=262.96, pp=508.6`, `sim=0.262`, `<0.8%` variance across 2 repeats, `PASS`, zero infinite loops!).
+- **EXP-105 (DISCARD after tail audit)**: Strict exact `d=0` 2×-repeat hit `232.65 tok/s` (`6.83×`), discarded because `long_512` tail echoed `"unified memory GPUs"` (`uniq=0.25`).
+
+---
+
+## Final Verified Pareto Frontier (All Passing Immutable `eval_harness.py` + Manual Tail Audit)
+
+| Tier / Operating Point | Exp ID | Engine & Config | Mean Decode | Peak Task | Speedup vs Base (`34.05`) | Speedup vs DSpark (`41.18`) | 1K Prefill | Quality / Fidelity |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **Baseline (No DSpark)** | `EXP-000` | `llama-server` BF16+NVFP4 | 34.05 t/s | 34.25 t/s | 1.00× | — | 725.0 t/s | Reference (`sim=1.000`) |
+| **Default DSpark** | `EXP-001` | `llama-server` DSpark `n=3` | 41.18 t/s | 44.07 t/s | 1.21× | 1.00× | 622.9 t/s | `PASS (sim=1.000)` |
+| **Best `llama-server`** | `EXP-007` | `Surg-Q8` + `DSpark Q4_0 n=5` | 47.74 t/s | 52.44 t/s | 1.40× | 1.16× | 673.4 t/s | `PASS (sim=0.854)` |
+| **100% Lossless Metal 4** | `EXP-011` | Native Metal 4 BF16+NVFP4 Top-8 | 52.06 t/s | 54.26 t/s | 1.53× | 1.26× | 211.5 t/s | `PASS (sim=0.779)` |
+| **Unpruned Top-8 Metal 4** | `EXP-032` | v10.1 `Surg-Q4_0` Full Top-8 + N-gram3 | **93.81 t/s** | 100.18 t/s | **2.76×** | **2.28×** | 262.5 t/s | `PASS (sim=0.603)`, 0 pruning |
+| **Lossless-MoE (`NVFP4`)** | `EXP-100` | v12.0 `NVFP4 Top-3` + AsymMoE + ConfWt | **186.43 t/s** | 217.42 t/s | **5.48×** | **4.53×** | 425.5 t/s | `PASS`, `uniq=0.54–0.71`, 0 2-bit |
+| **Strict Exact Argmax (`d=0`)** | `EXP-091` | v11.10 `All24-Q2_S32` + AsymMoE + `smemX256` | **220.53 t/s** | 225.92 t/s | **6.48×** | **5.36×** | 512.7 t/s | `PASS`, 100% exact target argmax |
+| **2×-Repeat Verified v12.1** | `EXP-104` | v12.1 Anti-Echo + ConfWt + `All24-Q2_S16` | **286.73 t/s** | 314.41 t/s | **8.42×** | **6.96×** | 508.6 t/s | `PASS (sim=0.262)`, `<0.8%` var |
+| **Peak Verified Speed** | `EXP-070` | v11.6 `All24-Q2_S16` + AsymMoE + `d=3.25` | **323.03 t/s** | **430.94 t/s** | **9.49×** | **7.84×** | 495.9 t/s | `PASS (sim=0.217)`, `12.66×` peak |

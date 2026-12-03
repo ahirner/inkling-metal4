@@ -70,7 +70,11 @@ def format_inkling_prompt(messages: list, effort=None) -> str:
 
 class Metal4Runtime:
     def __init__(self, model_path: str, dspark_path: str, max_ctx: int,
-                 n_draft: int, top_k: int, n_passes: int, tau: float, ngram: bool):
+                 n_draft: int, top_k: int, n_passes: int, tau: float, ngram: bool,
+                 moe_q2: int = 0, attn_q2: int = 0, top_k_core: int = 0,
+                 accept_delta: float = 0.0, tk_pass: tuple = (0, 0, 0),
+                 moe_pool: int = 0, moe_asym: int = 0, skip_p1_moe: int = 0,
+                 dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0):
         self.lock = threading.Lock()
         self.tok_lib = ctypes.CDLL(str(ROOT / "build/libtok_bridge.dylib"))
         self.tok_lib.tok_open.restype = ctypes.c_void_p
@@ -103,6 +107,24 @@ class Metal4Runtime:
             ctypes.c_float(tau),
             ctypes.c_int(1 if ngram else 0),
         )
+        if moe_q2 > 0 or attn_q2 > 0 or top_k_core > 0:
+            self.eng_lib.inkling_set_q2(
+                self.eng_h,
+                ctypes.c_uint32(moe_q2),
+                ctypes.c_uint32(attn_q2),
+                ctypes.c_uint32(top_k_core),
+            )
+        if accept_delta > 0.0 or any(tk_pass):
+            self.eng_lib.inkling_set_accept_delta(
+                self.eng_h,
+                ctypes.c_float(accept_delta),
+                ctypes.c_uint32(tk_pass[0]),
+                ctypes.c_uint32(tk_pass[1]),
+                ctypes.c_uint32(tk_pass[2]),
+                ctypes.c_int(0),
+            )
+        if moe_pool > 0 or moe_asym > 0 or skip_p1_moe > 0 or dspark_lm_q2 > 0 or lm_q2 > 0 or conf_boost > 0.0:
+            self.eng_lib.inkling_set_v11(self.eng_h, ctypes.c_uint32(moe_pool), ctypes.c_uint32(moe_asym), ctypes.c_uint32(skip_p1_moe), ctypes.c_uint32(dspark_lm_q2), ctypes.c_uint32(lm_q2), ctypes.c_float(conf_boost))
         self.piece_buf = ctypes.create_string_buffer(256)
 
     def encode(self, text: str) -> list[int]:
@@ -295,15 +317,29 @@ def main():
     ap.add_argument("--ctx", type=int, default=4096)
     ap.add_argument("--n-draft", type=int, default=0)
     ap.add_argument("--top-k", type=int, default=8)
+    ap.add_argument("--top-k-core", type=int, default=0)
+    ap.add_argument("--top-k-pass", default="")
+    ap.add_argument("--moe-q2", type=int, default=0)
+    ap.add_argument("--attn-q2", type=int, default=0)
+    ap.add_argument("--moe-pool", type=int, default=0)
+    ap.add_argument("--moe-asym", type=int, default=0)
+    ap.add_argument("--skip-p1-moe", type=int, default=0)
+    ap.add_argument("--dspark-lm-q2", type=int, default=0)
+    ap.add_argument("--lm-q2", type=int, default=0)
+    ap.add_argument("--conf-boost", type=float, default=0.0)
+    ap.add_argument("--accept-delta", type=float, default=0.0)
     ap.add_argument("--n-passes", type=int, default=3)
     ap.add_argument("--tau", type=float, default=0.0)
     ap.add_argument("--ngram", action="store_true")
     ap.add_argument("--alias", default="inkling-2-mini")
     args = ap.parse_args()
 
-    rt = Metal4Runtime(args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram)
+    tk_pass = tuple(int(x) for x in args.top_k_pass.split(",")) if args.top_k_pass else (0, 0, 0)
+    rt = Metal4Runtime(args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram,
+                       args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
+                       args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost)
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(rt, args.alias))
-    print(f"InklingMetal4 server ready on http://127.0.0.1:{args.port}/v1 (top_k={args.top_k}, passes={args.n_passes}, n_draft={args.n_draft}, tau={args.tau}, ngram={args.ngram})", flush=True)
+    print(f"InklingMetal4 server ready on http://127.0.0.1:{args.port}/v1 (top_k={args.top_k}, moe_q2={args.moe_q2}, moe_asym={args.moe_asym}, skip_p1_moe={args.skip_p1_moe}, delta={args.accept_delta}, n_draft={args.n_draft}, ngram={args.ngram})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

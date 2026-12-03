@@ -709,8 +709,10 @@ kernel void k_moe_gu_situ_dedup_nvfp4(
     ushort sg   [[simdgroup_index_in_threadgroup]])
 {
     const uint u = tgp.y;
+    if (u >= ulist->n_unique) return;
     const int32_t eid = ulist->eids[u];
     const uint nt = ulist->ntoks[u];
+    if (nt == 0) return;
     const uint row0 = (tgp.x * 2 + sg) * 2;
     const uint nb = p.D >> 6;
     const uint nsb = p.D >> 4;
@@ -929,8 +931,10 @@ kernel void k_moe_dn_dedup_nvfp4(
     ushort sg   [[simdgroup_index_in_threadgroup]])
 {
     const uint u = tgp.y;
+    if (u >= ulist->n_unique) return;
     const int32_t eid = ulist->eids[u];
     const uint nt = ulist->ntoks[u];
+    if (nt == 0) return;
     const uint row0 = (tgp.x * 2 + sg) * 4;
     const uint nb = p.FF >> 6;
     const uint nsb = p.FF >> 4;
