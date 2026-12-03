@@ -1,0 +1,11 @@
+third_party/
+models/
+build/
+*.gguf
+*.bin
+*.o
+*.dylib
+__pycache__/
+*.pyc
+.DS_Store
+logs/*.log

@@ -1,0 +1,1 @@
+exp_id	timestamp	track	name	status	decode_tps	prose_tps	code_tps	long_tps	e2e_tps	prefill_1k_tps	ttft_1k_ms	speedup_vs_base	speedup_vs_dspark	quality	notes
