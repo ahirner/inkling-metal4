@@ -1609,7 +1609,7 @@ public:
 
             for (uint32_t il = 0; il < CORE_START; ++il) {
                 maybe_capture(visit++);
-                encodeLayer(enc, il, il, B, n_blocks, nullptr, save_conv_hist, 0, compute_logits);
+                encodeLayer(enc, il, il, B, n_blocks, nullptr, save_conv_hist, 0, save_conv_hist);
             }
             encodeCopy(enc, b_cur, 0, b_prelude, 0, B * D);
             const uint32_t pre_nb = n_blocks;
@@ -1624,17 +1624,17 @@ public:
                 for (uint32_t ip = CORE_START; ip < CORE_END; ++ip) {
                     maybe_capture(visit++);
                     uint32_t il = (pass == 0) ? ip : (N_PHYS + (pass - 1) * (CORE_END - CORE_START) + (ip - CORE_START));
-                    if (pass == 0) encodeLayer(enc, il, ip, B, n_blocks, nullptr, save_conv_hist, pass, compute_logits);
+                    if (pass == 0) encodeLayer(enc, il, ip, B, n_blocks, nullptr, save_conv_hist, pass, save_conv_hist);
                     else {
                         const auto& lp = loops[ip - CORE_START];
                         encodeMixDual(enc, b_bank, 0, b_bank_out, lp.msg_query, 0, b_msgs, b_msgs_norm, 2, 4, B);
-                        encodeLayer(enc, il, ip, B, n_blocks, &lp, save_conv_hist, pass, compute_logits);
+                        encodeLayer(enc, il, ip, B, n_blocks, &lp, save_conv_hist, pass, save_conv_hist);
                     }
                 }
             }
             for (uint32_t il = CORE_END; il < N_PHYS; ++il) {
                 maybe_capture(visit++);
-                encodeLayer(enc, il, il, B, n_blocks, nullptr, save_conv_hist, 0, compute_logits);
+                encodeLayer(enc, il, il, B, n_blocks, nullptr, save_conv_hist, 0, save_conv_hist);
             }
 
             if (compute_logits || has_dspark) {
@@ -2403,6 +2403,13 @@ public:
     void generateStream(const int32_t* prompt_tokens, int n_prompt, int max_tokens,
                         int32_t eos_id, int32_t eot_id, TokenCB cb, void* ud, GenStats* st) {
         reset();
+        if (n_prompt <= 0) return;
+        if ((uint32_t)n_prompt + 8u >= full_ctx) {
+            throw std::runtime_error("Prompt length exceeds engine max_ctx (" + std::to_string(n_prompt) + " >= " + std::to_string(full_ctx) + ")");
+        }
+        int safe_max = std::min<int>(max_tokens, (int)(full_ctx - (uint32_t)n_prompt - 8u));
+        if (safe_max <= 0) return;
+        max_tokens = safe_max;
         auto tp0 = std::chrono::high_resolution_clock::now();
         int32_t next_tok = 0;
         bool use_ds = has_dspark && cfg_n_draft > 0;

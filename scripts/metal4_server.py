@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible HTTP/SSE server for InklingMetal4 native Metal 4 engine."""
+"""OpenAI-compatible HTTP/SSE server for InklingMetal4 native Metal 4 engine.
+
+Supports:
+  - GET  /v1/models, /health
+  - POST /v1/chat/completions (streaming & non-streaming, reasoning_effort, tools, tool_calls, stop)
+  - POST /v1/responses        (streaming & non-streaming, OpenAI Responses API for Codex/downstream clients)
+"""
 import argparse
 import ctypes
 import json
@@ -7,21 +13,42 @@ import queue
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+TOK_EOT = 199999
+TOK_MSG_USER = 200000
 TOK_MSG_MODEL = 200001
+TOK_MSG_SYSTEM = 200002
+TOK_MSG_TOOL = 200003
 TOK_CONTENT_TEXT = 200004
+TOK_CONTENT_IMAGE = 200005
 TOK_EOS = 200006
 TOK_CONTENT_THINK = 200008
 TOK_END_MSG = 200010
-TOK_EOT = 199999
+TOK_CONTENT_XML = 200024
+TOK_INVOKE_TOOL_JSON = 200049
+TOK_INVOKE_TOOL_TEXT = 200057
 
 EFFORT_MAP = {
-    "none": "0", "minimal": "0.1", "low": "0.2", "medium": "0.7",
-    "high": "0.9", "xhigh": "0.99", "max": "0.99",
+    "none": 0.0,
+    "minimal": 0.1,
+    "low": 0.2,
+    "medium": 0.7,
+    "high": 0.9,
+    "xhigh": 0.99,
+    "max": 0.99,
+}
+
+ROLE_TOKEN = {
+    "user": "<|message_user|>",
+    "assistant": "<|message_model|>",
+    "system": "<|message_system|>",
+    "developer": "<|message_system|>",
+    "tool": "<|message_tool|>",
 }
 
 
@@ -39,33 +66,255 @@ class InklingGenStats(ctypes.Structure):
 TOKEN_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_void_p)
 
 
-def format_inkling_prompt(messages: list, effort=None) -> str:
-    role_tok = {
-        "user": "<|message_user|>",
-        "assistant": "<|message_model|>",
-        "system": "<|message_system|>",
-        "tool": "<|message_tool|>",
-    }
+def _parse_effort_num(effort) -> float:
     if effort is None:
-        eff_str = "0.9"
-    elif isinstance(effort, str):
-        eff_str = EFFORT_MAP.get(effort.strip(), effort.strip())
+        return 0.9
+    if isinstance(effort, str):
+        key = effort.strip().lower()
+        num = EFFORT_MAP[key] if key in EFFORT_MAP else float(key)
     else:
-        eff_str = "0" if float(effort) == 0.0 else str(float(effort))
+        num = float(effort)
+    return max(0.0, min(0.99, num))
 
+
+def _format_effort(effort) -> str:
+    num = _parse_effort_num(effort)
+    eff_s = "0" if num == 0.0 else str(num)
+    return f"<|message_system|><|content_text|>Thinking effort level: {eff_s}<|end_message|>"
+
+
+def format_inkling_prompt(messages: list, effort=None, tools=None) -> str:
+    """Faithfully matches Inkling-2-Mini's GGUF Jinja chat_template."""
     out = []
+
+    if tools:
+        specs = []
+        for tool in tools:
+            fn = tool.get("function", tool) if isinstance(tool, dict) else {}
+            specs.append({
+                "description": fn.get("description") or "",
+                "name": fn.get("name", ""),
+                "parameters": fn.get("parameters") or {},
+                "type": tool.get("type") or "function",
+            })
+        spec_json = json.dumps(specs, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        out.append(f"<|message_system|>tool_declare<|content_xml|>{spec_json}<|end_message|>")
+
     effort_emitted = False
     for m in messages:
-        role = m["role"]
+        raw_role = m.get("role", "user")
+        role = "system" if raw_role == "developer" else raw_role
+        if role not in ROLE_TOKEN:
+            raise ValueError(f"Unsupported message role: {raw_role}")
         if not effort_emitted and role != "system":
-            out.append(f"<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>")
+            out.append(_format_effort(effort))
             effort_emitted = True
-        rt = role_tok[role]
-        content = m.get("content") or ""
-        out.append(f"{rt}<|content_text|>{content}<|end_message|>")
+
+        header = ROLE_TOKEN[role]
+        if role == "tool":
+            tname = m.get("name") or ""
+            if not tname and m.get("tool_call_id"):
+                tcid = m["tool_call_id"]
+                for prev in messages:
+                    if prev.get("role") == "assistant" and prev.get("tool_calls"):
+                        for tc in prev["tool_calls"]:
+                            if tc.get("id") == tcid:
+                                tname = (tc.get("function") or {}).get("name", "")
+            header += tname
+        elif role == "assistant" and m.get("name"):
+            header += m["name"]
+
+        rc = m.get("reasoning_content")
+        if role == "assistant" and rc:
+            out.append(f"{header}<|content_thinking|>{rc}<|end_message|>")
+
+        content = m.get("content")
+        tool_calls = m.get("tool_calls") or []
+        if isinstance(content, str):
+            if content or not (role == "assistant" and (tool_calls or rc)):
+                out.append(f"{header}<|content_text|>{content}<|end_message|>")
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    out.append(f"{header}<|content_text|>{part}<|end_message|>")
+                elif isinstance(part, dict):
+                    ptype = part.get("type", "text")
+                    if ptype in ("text", "input_text", "output_text"):
+                        out.append(f"{header}<|content_text|>{part.get('text', '')}<|end_message|>")
+                    elif ptype in ("image", "input_image", "image_url"):
+                        raise ValueError("Image inputs are not supported by the text-only Metal 4 backend; use `inkling-llama` for vision.")
+                    else:
+                        raise ValueError(f"Unsupported content part type: {ptype}")
+        elif content is None and not (role == "assistant" and (tool_calls or rc)):
+            out.append(f"{header}<|content_text|><|end_message|>")
+
+        if role == "assistant" and tool_calls:
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                fname = fn.get("name", "")
+                raw_args = fn.get("arguments", {})
+                if isinstance(raw_args, str):
+                    try:
+                        args_obj = json.loads(raw_args) if raw_args.strip() else {}
+                    except json.JSONDecodeError:
+                        args_obj = {}
+                elif isinstance(raw_args, dict):
+                    args_obj = raw_args
+                else:
+                    args_obj = {}
+                args_parts = [
+                    f"{json.dumps(k, ensure_ascii=False)}:{json.dumps(args_obj[k], separators=(',', ':'), ensure_ascii=False)}"
+                    for k in sorted(args_obj.keys())
+                ]
+                fn_json = json.dumps(fname, ensure_ascii=False)
+                out.append(f"<|message_model|>{fname}<|content_invoke_tool_json|>{{\"name\":{fn_json},\"args\":{{{','.join(args_parts)}}}}}<|end_message|>")
+
+        if role == "assistant":
+            out.append("<|content_model_end_sampling|>")
+
     if not effort_emitted:
-        out.append(f"<|message_system|><|content_text|>Thinking effort level: {eff_str}<|end_message|>")
+        out.append(_format_effort(effort))
+    if _parse_effort_num(effort) == 0.0 and not tools:
+        # Force immediate visible answer when thinking is explicitly disabled (reasoning_effort="none").
+        out.append("<|message_model|><|content_text|>")
     return "".join(out)
+
+
+def _parse_tool_payload(raw_text: str, header_hint: str = "") -> dict:
+    raw = raw_text.strip()
+    name = header_hint.strip()
+    args_str = "{}"
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            name = obj.get("name") or name
+            args = obj.get("args") if "args" in obj else obj.get("arguments", {})
+            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    except json.JSONDecodeError:
+        args_str = raw or "{}"
+    return {
+        "id": f"call_{uuid.uuid4().hex[:12]}",
+        "type": "function",
+        "function": {"name": name, "arguments": args_str},
+    }
+
+
+class InklingStreamParser:
+    """State machine translating Inkling special tokens into text / reasoning / tool_calls."""
+
+    def __init__(self, stop_seqs=None):
+        self.mode = "text"
+        self.utf8_buf = bytearray()
+        self.header_buf = bytearray()
+        self.tool_buf = bytearray()
+        self.finish = "length"
+        self.tool_calls = []
+        self.stop_seqs = [s for s in (stop_seqs or []) if isinstance(s, str) and s]
+        self.acc_text = ""
+        self.stopped_by_seq = False
+
+    def feed(self, tid: int, decode_fn):
+        """Returns list of events: ('text', s) | ('reasoning', s) | ('tool_call', tc_dict, idx)."""
+        events = []
+        if tid in (TOK_EOS, TOK_EOT):
+            self.finish = "tool_calls" if self.tool_calls else "stop"
+            return events
+        if tid == TOK_MSG_MODEL:
+            self._flush_utf8(events)
+            self.mode = "header"
+            self.header_buf.clear()
+            return events
+        if tid == TOK_CONTENT_THINK:
+            self._flush_utf8(events)
+            self.header_buf.clear()
+            self.mode = "reasoning"
+            return events
+        if tid == TOK_CONTENT_TEXT:
+            self._flush_utf8(events)
+            self.header_buf.clear()
+            self.mode = "text"
+            return events
+        if tid in (TOK_INVOKE_TOOL_JSON, TOK_INVOKE_TOOL_TEXT):
+            self._flush_utf8(events)
+            self.tool_buf.clear()
+            self.mode = "tool_json"
+            return events
+        if tid == TOK_END_MSG:
+            self._flush_utf8(events)
+            if self.mode == "tool_json":
+                hint = self.header_buf.decode("utf-8", errors="replace")
+                raw = self.tool_buf.decode("utf-8", errors="replace")
+                tc = _parse_tool_payload(raw, hint)
+                idx = len(self.tool_calls)
+                self.tool_calls.append(tc)
+                events.append(("tool_call", tc, idx))
+                self.tool_buf.clear()
+                self.header_buf.clear()
+            self.mode = "idle"
+            return events
+        if tid >= 200000:
+            return events
+
+        piece = decode_fn(tid)
+        if not piece:
+            return events
+        if self.mode == "header":
+            self.header_buf.extend(piece)
+            return events
+        if self.mode == "tool_json":
+            self.tool_buf.extend(piece)
+            return events
+        if self.mode == "idle":
+            return events
+
+        self.utf8_buf.extend(piece)
+        try:
+            text = self.utf8_buf.decode("utf-8")
+            self.utf8_buf.clear()
+        except UnicodeDecodeError:
+            return events
+
+        if self.mode == "reasoning":
+            events.append(("reasoning", text))
+        else:
+            if self.stop_seqs:
+                self.acc_text += text
+                for s in self.stop_seqs:
+                    idx = self.acc_text.find(s)
+                    if idx >= 0:
+                        trim = len(self.acc_text) - idx
+                        if trim < len(text):
+                            events.append(("text", text[: len(text) - trim]))
+                        self.finish = "stop"
+                        self.stopped_by_seq = True
+                        return events
+            events.append(("text", text))
+        return events
+
+    def _flush_utf8(self, events):
+        if not self.utf8_buf:
+            return
+        text = self.utf8_buf.decode("utf-8", errors="replace")
+        self.utf8_buf.clear()
+        if self.mode == "reasoning":
+            events.append(("reasoning", text))
+        elif self.mode == "text":
+            events.append(("text", text))
+
+    def finish_flush(self):
+        events = []
+        self._flush_utf8(events)
+        if self.mode == "tool_json" and self.tool_buf:
+            hint = self.header_buf.decode("utf-8", errors="replace")
+            raw = self.tool_buf.decode("utf-8", errors="replace")
+            tc = _parse_tool_payload(raw, hint)
+            idx = len(self.tool_calls)
+            self.tool_calls.append(tc)
+            events.append(("tool_call", tc, idx))
+            self.tool_buf.clear()
+        if self.tool_calls and self.finish == "stop":
+            self.finish = "tool_calls"
+        return events
 
 
 class Metal4Runtime:
@@ -76,6 +325,7 @@ class Metal4Runtime:
                  moe_pool: int = 0, moe_asym: int = 0, skip_p1_moe: int = 0,
                  dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0):
         self.lock = threading.Lock()
+        self.max_ctx = max_ctx
         self.tok_lib = ctypes.CDLL(str(ROOT / "build/libtok_bridge.dylib"))
         self.tok_lib.tok_open.restype = ctypes.c_void_p
         self.tok_lib.tok_encode.restype = ctypes.c_int32
@@ -124,7 +374,15 @@ class Metal4Runtime:
                 ctypes.c_int(0),
             )
         if moe_pool > 0 or moe_asym > 0 or skip_p1_moe > 0 or dspark_lm_q2 > 0 or lm_q2 > 0 or conf_boost > 0.0:
-            self.eng_lib.inkling_set_v11(self.eng_h, ctypes.c_uint32(moe_pool), ctypes.c_uint32(moe_asym), ctypes.c_uint32(skip_p1_moe), ctypes.c_uint32(dspark_lm_q2), ctypes.c_uint32(lm_q2), ctypes.c_float(conf_boost))
+            self.eng_lib.inkling_set_v11(
+                self.eng_h,
+                ctypes.c_uint32(moe_pool),
+                ctypes.c_uint32(moe_asym),
+                ctypes.c_uint32(skip_p1_moe),
+                ctypes.c_uint32(dspark_lm_q2),
+                ctypes.c_uint32(lm_q2),
+                ctypes.c_float(conf_boost),
+            )
         self.piece_buf = ctypes.create_string_buffer(256)
 
     def encode(self, text: str) -> list[int]:
@@ -145,6 +403,66 @@ class Metal4Runtime:
         return self.piece_buf.raw[:n]
 
 
+def _make_timings(stats: InklingGenStats) -> dict:
+    pred_n = stats.generated_tokens
+    dec_s = stats.decode_ms / 1000.0
+    pre_s = stats.prefill_ms / 1000.0
+    pred_tps = (max(pred_n - 1, 1) / dec_s) if dec_s > 0 else 0.0
+    pre_tps = (stats.prompt_tokens / pre_s) if pre_s > 0 else 0.0
+    return {
+        "prompt_n": stats.prompt_tokens,
+        "prompt_ms": round(stats.prefill_ms, 2),
+        "prompt_per_second": round(pre_tps, 2),
+        "predicted_n": pred_n,
+        "predicted_ms": round(stats.decode_ms, 2),
+        "predicted_per_second": round(pred_tps, 2),
+        "draft_n": stats.draft_n,
+        "draft_n_accepted": stats.draft_accepted,
+    }
+
+
+def _responses_to_messages(req: dict) -> tuple[list, object, list | None]:
+    messages = []
+    instructions = req.get("instructions")
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+    inp = req.get("input")
+    if isinstance(inp, str):
+        messages.append({"role": "user", "content": inp})
+    elif isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type", "message")
+            if itype == "function_call":
+                messages.append({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": item.get("call_id") or item.get("id") or "call_0",
+                        "type": "function",
+                        "function": {
+                            "name": item.get("name", ""),
+                            "arguments": item.get("arguments", "{}"),
+                        },
+                    }],
+                })
+            elif itype == "function_call_output":
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id", ""),
+                    "content": str(item.get("output", "")),
+                })
+            elif "role" in item:
+                messages.append({"role": item["role"], "content": item.get("content", "")})
+    reasoning_obj = req.get("reasoning") or {}
+    effort = reasoning_obj.get("effort") if isinstance(reasoning_obj, dict) else None
+    if effort is None:
+        effort = req.get("reasoning_effort")
+    tools = req.get("tools")
+    return messages, effort, tools
+
+
 def make_handler(rt: Metal4Runtime, alias: str):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -162,27 +480,59 @@ def make_handler(rt: Metal4Runtime, alias: str):
 
         def do_GET(self):
             if self.path.startswith("/v1/models"):
-                self._send_json(200, {"object": "list", "data": [{"id": alias, "object": "model"}]})
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{
+                        "id": alias,
+                        "object": "model",
+                        "owned_by": "inkling-metal4",
+                        "meta": {"n_ctx_train": rt.max_ctx},
+                    }],
+                })
             elif self.path.startswith("/health"):
-                self._send_json(200, {"status": "ok"})
+                self._send_json(200, {"status": "ok", "model": alias, "ctx": rt.max_ctx})
             else:
-                self._send_json(404, {"error": "not found"})
+                self._send_json(404, {"error": {"message": "not found"}})
 
         def do_POST(self):
-            if not self.path.startswith("/v1/chat/completions"):
-                self._send_json(404, {"error": "not found"})
-                return
             length = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            try:
+                req = json.loads(self.rfile.read(length).decode("utf-8"))
+            except Exception as exc:
+                self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}"}})
+                return
+
+            if self.path.startswith("/v1/chat/completions"):
+                self._handle_chat_completions(req)
+            elif self.path.startswith("/v1/responses"):
+                self._handle_responses(req)
+            else:
+                self._send_json(404, {"error": {"message": "not found"}})
+
+        def _handle_chat_completions(self, req: dict):
             messages = req.get("messages", [])
-            max_tokens = int(req.get("max_tokens", 256))
+            max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 2048)
             stream = bool(req.get("stream", False))
             effort = (req.get("chat_template_kwargs") or {}).get("reasoning_effort", req.get("reasoning_effort"))
+            tools = req.get("tools")
+            stop = req.get("stop")
+            if isinstance(stop, str):
+                stop = [stop]
 
-            prompt_str = format_inkling_prompt(messages, effort)
+            try:
+                prompt_str = format_inkling_prompt(messages, effort=effort, tools=tools)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
             prompt_ids = rt.encode(prompt_str)
+            if len(prompt_ids) + 8 >= rt.max_ctx:
+                self._send_json(400, {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_ctx {rt.max_ctx}"}})
+                return
             p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
             stats = InklingGenStats()
+            cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+            created = int(time.time())
 
             if stream:
                 self.send_response(200)
@@ -191,40 +541,195 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-                state = {"mode": "text", "buf": b"", "finish": "length"}
+                parser = InklingStreamParser(stop_seqs=stop)
                 tok_q: queue.Queue = queue.Queue()
+                stop_flag = {"hit": False}
 
                 def write_sse(obj: dict):
                     self.wfile.write(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
                     self.wfile.flush()
+
+                def emit_events(events):
+                    for ev in events:
+                        kind = ev[0]
+                        if kind == "reasoning":
+                            delta = {"reasoning_content": ev[1]}
+                        elif kind == "text":
+                            delta = {"content": ev[1]}
+                        elif kind == "tool_call":
+                            tc, idx = ev[1], ev[2]
+                            delta = {"tool_calls": [{"index": idx, **tc}]}
+                        else:
+                            continue
+                        write_sse({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": alias,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                        })
 
                 def writer_loop():
                     while True:
                         tid = tok_q.get()
                         if tid is None:
                             break
-                        if tid in (TOK_EOS, TOK_EOT):
-                            state["finish"] = "stop"
-                            continue
-                        if tid == TOK_CONTENT_THINK:
-                            state["mode"] = "reasoning"
-                            continue
-                        if tid == TOK_CONTENT_TEXT:
-                            state["mode"] = "text"
-                            continue
-                        if tid in (TOK_MSG_MODEL, TOK_END_MSG):
-                            continue
-                        piece = rt.decode_piece(tid)
-                        if not piece:
-                            continue
-                        state["buf"] += piece
-                        try:
-                            text = state["buf"].decode("utf-8")
-                            state["buf"] = b""
-                        except UnicodeDecodeError:
-                            continue
-                        delta = {"reasoning_content": text} if state["mode"] == "reasoning" else {"content": text}
-                        write_sse({"id": "cmpl-m4", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+                        evs = parser.feed(tid, rt.decode_piece)
+                        if evs:
+                            emit_events(evs)
+                        if parser.stopped_by_seq:
+                            stop_flag["hit"] = True
+
+                wt = threading.Thread(target=writer_loop, daemon=True)
+                wt.start()
+
+                @TOKEN_CB
+                def on_tok(toks, n_toks, _ud):
+                    if stop_flag["hit"]:
+                        return 1
+                    for i in range(n_toks):
+                        tok_q.put(toks[i])
+                    return 0
+
+                with rt.lock:
+                    rc = rt.eng_lib.inkling_generate(
+                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
+                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
+                    )
+                tok_q.put(None)
+                wt.join()
+
+                if rc != 0:
+                    write_sse({"error": {"message": "Engine generation error"}})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+
+                emit_events(parser.finish_flush())
+                timings = _make_timings(stats)
+                write_sse({
+                    "id": cmpl_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": alias,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": parser.finish}],
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    },
+                    "timings": timings,
+                })
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                parser = InklingStreamParser(stop_seqs=stop)
+                c_parts, r_parts = [], []
+
+                @TOKEN_CB
+                def on_tok(toks, n_toks, _ud):
+                    for i in range(n_toks):
+                        for ev in parser.feed(toks[i], rt.decode_piece):
+                            if ev[0] == "reasoning":
+                                r_parts.append(ev[1])
+                            elif ev[0] == "text":
+                                c_parts.append(ev[1])
+                        if parser.stopped_by_seq:
+                            return 1
+                    return 0
+
+                with rt.lock:
+                    rc = rt.eng_lib.inkling_generate(
+                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
+                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
+                    )
+                if rc != 0:
+                    self._send_json(500, {"error": {"message": "Engine generation error"}})
+                    return
+
+                for ev in parser.finish_flush():
+                    if ev[0] == "reasoning":
+                        r_parts.append(ev[1])
+                    elif ev[0] == "text":
+                        c_parts.append(ev[1])
+
+                msg = {"role": "assistant", "content": "".join(c_parts)}
+                if r_parts:
+                    msg["reasoning_content"] = "".join(r_parts)
+                if parser.tool_calls:
+                    msg["tool_calls"] = parser.tool_calls
+
+                self._send_json(200, {
+                    "id": cmpl_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": alias,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": parser.finish}],
+                    "usage": {
+                        "prompt_tokens": stats.prompt_tokens,
+                        "completion_tokens": stats.generated_tokens,
+                        "total_tokens": stats.prompt_tokens + stats.generated_tokens,
+                    },
+                    "timings": _make_timings(stats),
+                })
+
+        def _handle_responses(self, req: dict):
+            messages, effort, tools = _responses_to_messages(req)
+            max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 4096)
+            stream = bool(req.get("stream", False))
+            try:
+                prompt_str = format_inkling_prompt(messages, effort=effort, tools=tools)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
+
+            prompt_ids = rt.encode(prompt_str)
+            if len(prompt_ids) + 8 >= rt.max_ctx:
+                self._send_json(400, {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_ctx {rt.max_ctx}"}})
+                return
+            p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
+            stats = InklingGenStats()
+            resp_id = f"resp_{uuid.uuid4().hex[:12]}"
+            msg_id = f"msg_{uuid.uuid4().hex[:12]}"
+            created = int(time.time())
+
+            parser = InklingStreamParser()
+            c_parts, r_parts = [], []
+
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def send_ev(ev_type: str, payload: dict):
+                    self.wfile.write(f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                send_ev("response.created", {"type": "response.created", "response": {"id": resp_id, "object": "response", "status": "in_progress", "model": alias, "output": []}})
+                tok_q: queue.Queue = queue.Queue()
+                msg_started = {"v": False}
+
+                def writer_loop():
+                    while True:
+                        tid = tok_q.get()
+                        if tid is None:
+                            break
+                        for ev in parser.feed(tid, rt.decode_piece):
+                            if ev[0] == "reasoning":
+                                r_parts.append(ev[1])
+                            elif ev[0] == "text":
+                                if not msg_started["v"]:
+                                    msg_started["v"] = True
+                                    send_ev("response.output_item.added", {
+                                        "type": "response.output_item.added", "output_index": 0,
+                                        "item": {"id": msg_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []},
+                                    })
+                                c_parts.append(ev[1])
+                                send_ev("response.output_text.delta", {
+                                    "type": "response.output_text.delta", "item_id": msg_id, "output_index": 0, "content_index": 0, "delta": ev[1],
+                                })
 
                 wt = threading.Thread(target=writer_loop, daemon=True)
                 wt.start()
@@ -238,74 +743,76 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 with rt.lock:
                     rt.eng_lib.inkling_generate(
                         rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats)
+                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
                     )
                 tok_q.put(None)
                 wt.join()
+                for ev in parser.finish_flush():
+                    if ev[0] == "text":
+                        c_parts.append(ev[1])
+                        send_ev("response.output_text.delta", {
+                            "type": "response.output_text.delta", "item_id": msg_id, "output_index": 0, "content_index": 0, "delta": ev[1],
+                        })
 
-                if state["buf"]:
-                    text = state["buf"].decode("utf-8", errors="replace")
-                    delta = {"reasoning_content": text} if state["mode"] == "reasoning" else {"content": text}
-                    write_sse({"id": "cmpl-m4", "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
+                full_text = "".join(c_parts)
+                output_items = []
+                if full_text or not parser.tool_calls:
+                    item = {"id": msg_id, "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": full_text}]}
+                    output_items.append(item)
+                    send_ev("response.output_text.done", {"type": "response.output_text.done", "item_id": msg_id, "output_index": 0, "content_index": 0, "text": full_text})
+                    send_ev("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": item})
+                for tc in parser.tool_calls:
+                    fc_item = {
+                        "id": f"fc_{uuid.uuid4().hex[:10]}", "type": "function_call", "status": "completed",
+                        "call_id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"],
+                    }
+                    output_items.append(fc_item)
+                    send_ev("response.output_item.done", {"type": "response.output_item.done", "output_index": len(output_items) - 1, "item": fc_item})
 
-                pred_n = stats.generated_tokens
-                dec_s = stats.decode_ms / 1000.0
-                pre_s = stats.prefill_ms / 1000.0
-                pred_tps = (max(pred_n - 1, 1) / dec_s) if dec_s > 0 else 0.0
-                pre_tps = (stats.prompt_tokens / pre_s) if pre_s > 0 else 0.0
-                timings = {
-                    "prompt_n": stats.prompt_tokens,
-                    "prompt_ms": round(stats.prefill_ms, 2),
-                    "prompt_per_second": round(pre_tps, 2),
-                    "predicted_n": pred_n,
-                    "predicted_ms": round(stats.decode_ms, 2),
-                    "predicted_per_second": round(pred_tps, 2),
-                    "draft_n": stats.draft_n,
-                    "draft_n_accepted": stats.draft_accepted,
-                }
-                write_sse({
-                    "id": "cmpl-m4", "object": "chat.completion.chunk",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": state["finish"]}],
-                    "usage": {"prompt_tokens": stats.prompt_tokens, "completion_tokens": pred_n, "total_tokens": stats.prompt_tokens + pred_n},
-                    "timings": timings,
-                })
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
-            else:
-                # Non-streaming path
-                state = {"mode": "text", "r": bytearray(), "c": bytearray(), "finish": "length"}
-
-                @TOKEN_CB
-                def on_tok(toks, n_toks, _ud):
-                    for i in range(n_toks):
-                        tid = toks[i]
-                        if tid in (TOK_EOS, TOK_EOT): state["finish"] = "stop"; continue
-                        if tid == TOK_CONTENT_THINK: state["mode"] = "reasoning"; continue
-                        if tid == TOK_CONTENT_TEXT: state["mode"] = "text"; continue
-                        if tid in (TOK_MSG_MODEL, TOK_END_MSG): continue
-                        p = rt.decode_piece(tid)
-                        if state["mode"] == "reasoning": state["r"].extend(p)
-                        else: state["c"].extend(p)
-                    return 0
-
-                with rt.lock:
-                    rt.eng_lib.inkling_generate(
-                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats)
-                    )
-                pred_n = stats.generated_tokens
-                dec_s = stats.decode_ms / 1000.0
-                pre_s = stats.prefill_ms / 1000.0
-                self._send_json(200, {
-                    "id": "cmpl-m4", "object": "chat.completion",
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": state["c"].decode("utf-8", "replace"), "reasoning_content": state["r"].decode("utf-8", "replace")}, "finish_reason": state["finish"]}],
-                    "usage": {"prompt_tokens": stats.prompt_tokens, "completion_tokens": pred_n, "total_tokens": stats.prompt_tokens + pred_n},
-                    "timings": {
-                        "prompt_n": stats.prompt_tokens, "prompt_per_second": round(stats.prompt_tokens / max(pre_s, 1e-6), 2),
-                        "predicted_n": pred_n, "predicted_per_second": round(max(pred_n - 1, 1) / max(dec_s, 1e-6), 2),
-                        "draft_n": stats.draft_n, "draft_n_accepted": stats.draft_accepted,
+                send_ev("response.completed", {
+                    "type": "response.completed",
+                    "response": {
+                        "id": resp_id, "object": "response", "created_at": created, "status": "completed", "model": alias,
+                        "output": output_items, "output_text": full_text,
+                        "usage": {"input_tokens": stats.prompt_tokens, "output_tokens": stats.generated_tokens, "total_tokens": stats.prompt_tokens + stats.generated_tokens},
                     },
                 })
+                return
+
+            @TOKEN_CB
+            def on_tok(toks, n_toks, _ud):
+                for i in range(n_toks):
+                    for ev in parser.feed(toks[i], rt.decode_piece):
+                        if ev[0] == "reasoning":
+                            r_parts.append(ev[1])
+                        elif ev[0] == "text":
+                            c_parts.append(ev[1])
+                return 0
+
+            with rt.lock:
+                rt.eng_lib.inkling_generate(
+                    rt.eng_h, p_arr, len(prompt_ids), max_tokens,
+                    TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
+                )
+            for ev in parser.finish_flush():
+                if ev[0] == "text":
+                    c_parts.append(ev[1])
+            full_text = "".join(c_parts)
+            output_items = []
+            if full_text or not parser.tool_calls:
+                output_items.append({"id": msg_id, "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": full_text}]})
+            for tc in parser.tool_calls:
+                output_items.append({
+                    "id": f"fc_{uuid.uuid4().hex[:10]}", "type": "function_call", "status": "completed",
+                    "call_id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"],
+                })
+            self._send_json(200, {
+                "id": resp_id, "object": "response", "created_at": created, "status": "completed", "model": alias,
+                "output": output_items, "output_text": full_text,
+                "usage": {"input_tokens": stats.prompt_tokens, "output_tokens": stats.generated_tokens, "total_tokens": stats.prompt_tokens + stats.generated_tokens},
+                "timings": _make_timings(stats),
+            })
+
     return Handler
 
 
@@ -313,8 +820,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--dspark", default="")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8002)
-    ap.add_argument("--ctx", type=int, default=4096)
+    ap.add_argument("--ctx", type=int, default=32768)
     ap.add_argument("--n-draft", type=int, default=0)
     ap.add_argument("--top-k", type=int, default=8)
     ap.add_argument("--top-k-core", type=int, default=0)
@@ -335,11 +843,18 @@ def main():
     args = ap.parse_args()
 
     tk_pass = tuple(int(x) for x in args.top_k_pass.split(",")) if args.top_k_pass else (0, 0, 0)
-    rt = Metal4Runtime(args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram,
-                       args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
-                       args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost)
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(rt, args.alias))
-    print(f"InklingMetal4 server ready on http://127.0.0.1:{args.port}/v1 (top_k={args.top_k}, moe_q2={args.moe_q2}, moe_asym={args.moe_asym}, skip_p1_moe={args.skip_p1_moe}, delta={args.accept_delta}, n_draft={args.n_draft}, ngram={args.ngram})", flush=True)
+    rt = Metal4Runtime(
+        args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram,
+        args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
+        args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost,
+    )
+    srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
+    print(
+        f"InklingMetal4 server ready on http://{args.host}:{args.port}/v1 "
+        f"(ctx={args.ctx}, top_k={args.top_k}, moe_q2={args.moe_q2}, moe_asym={args.moe_asym}, "
+        f"delta={args.accept_delta}, conf_boost={args.conf_boost}, n_draft={args.n_draft}, ngram={args.ngram})",
+        flush=True,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
