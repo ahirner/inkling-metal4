@@ -624,7 +624,9 @@ kernel void k_fused_shortconv_spec(
     float4 wv = *(device const float4*)(w + c * 4);
     uint head = p.has_dyn ? (c / (p.C / p.n_heads)) : 0;
 
+    float a0 = 0, a1 = 0, a2 = 0;
     for (uint b = 0; b < p.B; ++b) {
+        if (p.branch_b_start > 0 && b == p.branch_b_start) { h0 = a0; h1 = a1; h2 = a2; }
         float xt = x[uint64_t(b) * p.C + c];
         float s = wv[0] * h0 + wv[1] * h1 + wv[2] * h2 + wv[3] * xt;
         if (p.has_dyn) {
@@ -635,6 +637,7 @@ kernel void k_fused_shortconv_spec(
         if (add_res) y += res_add[uint64_t(b) * p.C + c];
         out[uint64_t(b) * p.C + c] = y;
         h0 = h1; h1 = h2; h2 = xt;
+        if (b == 0) { a0 = h0; a1 = h1; a2 = h2; }
         uint64_t hoff = (uint64_t(b) * p.C + c) * 3;
         state_his[hoff + 0] = h0;
         state_his[hoff + 1] = h1;
@@ -1764,7 +1767,7 @@ kernel void k_dspark_folded_argmax_stage1(
     const uint row_end = min(V, row_start + 512);
 
     float best_v = -1e30f, sec_v = -1e30f;
-    int32_t best_i = 0;
+    int32_t best_i = 0, sec_i = 0;
 
     for (uint row = row_start + row_in_tg; row < row_end; row += 16) {
         float part = dot_q4_block(M_q4 + uint64_t(row) * 8 + blk, x0,x1,x2,x3,x4,x5,x6,x7, xsum);
@@ -1773,28 +1776,30 @@ kernel void k_dspark_folded_argmax_stage1(
         part += simd_shuffle_xor(part, 4);
         if (blk == 0) {
             float total = float(base_s[row]) + part;
-            if (total > best_v) { sec_v = best_v; best_v = total; best_i = int32_t(row); }
-            else if (total > sec_v) { sec_v = total; }
+            if (total > best_v) { sec_v = best_v; sec_i = best_i; best_v = total; best_i = int32_t(row); }
+            else if (total > sec_v) { sec_v = total; sec_i = int32_t(row); }
         }
     }
 
     threadgroup float sh_v[16], sh_s[16];
-    threadgroup int32_t sh_i[16];
-    if (blk == 0) { sh_v[row_in_tg] = best_v; sh_s[row_in_tg] = sec_v; sh_i[row_in_tg] = best_i; }
+    threadgroup int32_t sh_i[16], sh_si[16];
+    if (blk == 0) { sh_v[row_in_tg] = best_v; sh_s[row_in_tg] = sec_v; sh_i[row_in_tg] = best_i; sh_si[row_in_tg] = sec_i; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0) {
-        float bv = sh_v[0], sv = sh_s[0]; int32_t bi = sh_i[0];
+        float bv = sh_v[0], sv = sh_s[0]; int32_t bi = sh_i[0], si = sh_si[0];
         for (int k = 1; k < 16; ++k) {
             if (sh_v[k] > bv || (sh_v[k] == bv && sh_i[k] < bi)) {
-                sv = max(bv, sh_s[k]); bv = sh_v[k]; bi = sh_i[k];
-            } else {
-                sv = max(sv, sh_v[k]);
+                if (bv >= sh_s[k]) { sv = bv; si = bi; } else { sv = sh_s[k]; si = sh_si[k]; }
+                bv = sh_v[k]; bi = sh_i[k];
+            } else if (sh_v[k] > sv) {
+                sv = sh_v[k]; si = sh_i[k];
             }
         }
         uint n_tgs = (V + 511) / 512;
         p_val[tgp]         = bv;
         p_val[n_tgs + tgp] = sv;
         p_id[tgp]          = bi;
+        p_id[n_tgs + tgp]  = si;
     }
 }
 
@@ -1808,16 +1813,19 @@ kernel void k_dspark_argmax_stage2_write(
     uint tid [[thread_index_in_threadgroup]])
 {
     if (tid != 0) return;
-    float bv = -1e30f, sv = -1e30f; int32_t bi = 0;
+    float bv = -1e30f, sv = -1e30f; int32_t bi = 0, si = 0;
     for (uint i = 0; i < n_tgs; ++i) {
-        float v = p_val[i], s = p_val[n_tgs + i]; int32_t id = p_id[i];
+        float v = p_val[i], s = p_val[n_tgs + i];
+        int32_t id = p_id[i], sid = p_id[n_tgs + i];
         if (v > bv || (v == bv && id < bi)) {
-            sv = max(bv, s); bv = v; bi = id;
-        } else {
-            sv = max(sv, v);
+            if (bv >= s) { sv = bv; si = bi; } else { sv = s; si = sid; }
+            bv = v; bi = id;
+        } else if (v > sv) {
+            sv = v; si = id;
         }
     }
     draft_ts[step + 1] = bi;
+    if (step == 0) draft_ts[8] = si;
     float c1 = 30.0f * tanh(bv / 30.0f);
     float c2 = 30.0f * tanh(sv / 30.0f);
     margins[step] = c1 - c2;
@@ -1834,6 +1842,7 @@ struct SplitAttnParams {
     uint rel_extent;
     uint n_splits;
     float kq_scale;
+    uint branch_b_start;
 };
 
 kernel void k_fused_attn_split_gqa(
@@ -1853,7 +1862,9 @@ kernel void k_fused_attn_split_gqa(
     const uint hk = tgp.x, sp = tgp.y, b = tgp.z;
     const uint h0 = hk * 3, h1 = hk * 3 + 1, h2 = hk * 3 + 2;
     const uint pos = p.pos0 + b;
-    const uint p_start = (p.is_swa && pos >= p.swa_window) ? (pos - p.swa_window + 1) : 0;
+    const bool in_b = (p.branch_b_start > 0 && b >= p.branch_b_start);
+    const uint eff_pos = in_b ? (p.pos0 + 1 + (b - p.branch_b_start)) : pos;
+    const uint p_start = (p.is_swa && eff_pos >= p.swa_window) ? (eff_pos - p.swa_window + 1) : 0;
     const uint total_len = pos - p_start + 1;
     const uint chunk = (total_len + p.n_splits - 1) / p.n_splits;
     const uint sp_beg = p_start + sp * chunk;
@@ -1876,6 +1887,7 @@ kernel void k_fused_attn_split_gqa(
     float m2 = -1e30f, l2 = 0.0f; float4 o2 = float4(0.0f);
 
     for (uint kp = sp_beg + sg; kp < sp_end; kp += 4) {
+        if (in_b && kp > p.pos0 && kp < p.pos0 + p.branch_b_start) continue;
         uint slot = p.is_swa ? (kp % p.kv_capacity) : kp;
         uint64_t kv_off = (uint64_t(slot) * 8 + hk) * 128 + lane * 4;
         float4 kv = float4(*(device const half4*)(K_cache + kv_off));
@@ -1883,7 +1895,8 @@ kernel void k_fused_attn_split_gqa(
         float s1 = simd_sum(dot(qv1, kv));
         float s2 = simd_sum(dot(qv2, kv));
 
-        uint dist = pos - kp;
+        uint eff_kp = (in_b && kp >= p.pos0 + p.branch_b_start) ? (p.pos0 + 1 + (kp - (p.pos0 + p.branch_b_start))) : kp;
+        uint dist = eff_pos - eff_kp;
         if (dist < p.rel_extent) {
             float rw = (lane < 16) ? rel_bias[uint64_t(dist) * 16 + lane] : 0.0f;
             s0 += simd_sum(rw * ((lane < 16) ? sh_r[0][lane] : 0.0f));

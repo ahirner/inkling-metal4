@@ -71,3 +71,10 @@ Build a clean, self-contained C++20 / Objective-C++ / Metal 4 runtime (`inkling-
 - **KEEP** if `decode_tps` increases AND `quality` passes guardrail (no degenerate output, high similarity / low ΔPPL).
 - **DISCARD** (revert in git for code changes) if slower, crashes, or fails quality guardrail.
 - Always log EVERY experiment (kept or discarded) to `results.tsv`, document learnings in `EXPERIMENTS.md`, and refresh the HTML dashboard artifact.
+
+### Track E: Quality-Verified Production Engine (v13.0–v14.5) — **PROMOTED TO `local-model`!**
+- **Strict Real-Reasoning Gate (`bench/thorough_eval.py`)**: 31 tasks across 6 domains × 3 reasoning efforts (`none`/`low`/`high`). Promotion to default `inkling` requires beating speed AND matching/beating quality (`>= 26/28 = 92.9%`).
+- **262,144 Context + 3-Tier Exact Prefix KV Cache**: Linear full-attention KV (`9.7 GB`) + checkpointed SWA (`swa_cap=1040`)/short-conv/DSpark-RNN (~180 MB). Verified `117×` speedup on 1.6K turns and `713×` on 49.5K-token (>32K) Turn-2 cache hits (`398 ms` prefill).
+- **100% Bit-Exact Split `NVFP4A` + 100%-Lane Tail-Packing (`529.7 GB/s = 99.1%` M5 Max Peak!)**: Repacks 36B unaligned `block_nvfp4` into 128B-aligned interleaved Gate/Up `uint2 + uint8` and packs `nsb=144`/`nsb=72` tails across all 32 lanes (`4.60 ms → 3.56 ms` Down, `7.50 ms → 6.22 ms` Gate+Up).
+- **`SafeHighK 8/3` + Constant-`B` Adaptive 2-Branch Speculative Tree + Strict `d=0`**: Promoted as default **`inkling`** at **`27/28 (96.4%)` core / `30/31 (96.8%)` overall**, **`136.0 tok/s`** mean decode (`136.63 tok/s` on `eval_harness.py` = **`4.01×` base**), **`171.1s`** total wall (**`3.55×` faster wall than `llama.cpp`'s `607.0s`!**), and **`112.12 response tok/s` / `0.011s` TTFT** on `local-model bench inkling`!
+- **`inkling-fast`** upgraded to `SafeHighK 8/3 + n_draft=5 + Tree + Capped SafeConf(d=0, b=1.0)`: **`25/28 (89.3%)`**, **`145.8 tok/s`**, **`174.7s` wall** (`+3.6%` accuracy and `-55.3s` faster wall than old `inkling-fast`).

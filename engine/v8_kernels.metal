@@ -435,6 +435,7 @@ struct MegaQKVRParams {
     float log_floor;
     float log_alpha;
     float kv_scale; // 1/sqrt(5) for SWA, 1/3 for Full
+    uint branch_b_start;
 };
 
 kernel void k_mega_kv_conv_qkvr(
@@ -464,8 +465,8 @@ kernel void k_mega_kv_conv_qkvr(
         float4 qcw4 = *(device const float4*)(qcw + lane * 4);
         float rcw1 = (lane < 16) ? rcw[lane] : 0.0f;
         for (uint b = 0; b < p.B; ++b) {
-            uint pos = p.pos0 + b;
-            float tau = p.is_swa ? 1.0f : (1.0f + p.log_alpha * log(max(1.0f, float(pos + 1) / p.log_floor)));
+            uint eff_pos = (p.branch_b_start > 0 && b >= p.branch_b_start) ? (p.pos0 + 1 + (b - p.branch_b_start)) : (p.pos0 + b);
+            float tau = p.is_swa ? 1.0f : (1.0f + p.log_alpha * log(max(1.0f, float(eff_pos + 1) / p.log_floor)));
             device float* qh = Q + (uint64_t(b) * 24 + hid) * 128;
             float4 qv = *(device const float4*)(qh + lane * 4) * qcw4;
             float n2 = simd_sum(dot(qv, qv));
@@ -492,7 +493,9 @@ kernel void k_mega_kv_conv_qkvr(
         float4 ww2(w0[2], w1[2], w2[2], w3[2]);
         float4 ww3(w0[3], w1[3], w2[3], w3[3]);
 
+        float4 a0=0, a1=0, a2=0;
         for (uint b = 0; b < p.B; ++b) {
+            if (p.branch_b_start > 0 && b == p.branch_b_start) { h0 = a0; h1 = a1; h2 = a2; }
             uint pos = p.pos0 + b;
             float4 xt = *(device const float4*)(K_in + uint64_t(b) * 1024 + c0);
             float4 s = ww0 * h0 + ww1 * h1 + ww2 * h2 + ww3 * xt;
@@ -502,6 +505,7 @@ kernel void k_mega_kv_conv_qkvr(
             }
             float4 kv = (xt + s) * p.kv_scale;
             h0 = h1; h1 = h2; h2 = xt;
+            if (b == 0) { a0 = h0; a1 = h1; a2 = h2; }
             if (p.save_his) {
                 uint64_t hb = uint64_t(b) * 1024;
                 for (int j = 0; j < 4; ++j) {
@@ -532,7 +536,9 @@ kernel void k_mega_kv_conv_qkvr(
         float4 ww2(w0[2], w1[2], w2[2], w3[2]);
         float4 ww3(w0[3], w1[3], w2[3], w3[3]);
 
+        float4 a0=0, a1=0, a2=0;
         for (uint b = 0; b < p.B; ++b) {
+            if (p.branch_b_start > 0 && b == p.branch_b_start) { h0 = a0; h1 = a1; h2 = a2; }
             uint pos = p.pos0 + b;
             float4 xt = *(device const float4*)(V_in + uint64_t(b) * 1024 + c0);
             float4 s = ww0 * h0 + ww1 * h1 + ww2 * h2 + ww3 * xt;
@@ -542,6 +548,7 @@ kernel void k_mega_kv_conv_qkvr(
             }
             float4 vv = (xt + s) * p.kv_scale;
             h0 = h1; h1 = h2; h2 = xt;
+            if (b == 0) { a0 = h0; a1 = h1; a2 = h2; }
             if (p.save_his) {
                 uint64_t hb = uint64_t(b) * 1024;
                 for (int j = 0; j < 4; ++j) {

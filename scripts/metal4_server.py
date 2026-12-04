@@ -324,7 +324,10 @@ class Metal4Runtime:
                  moe_q2: int = 0, attn_q2: int = 0, top_k_core: int = 0,
                  accept_delta: float = 0.0, tk_pass: tuple = (0, 0, 0),
                  moe_pool: int = 0, moe_asym: int = 0, skip_p1_moe: int = 0,
-                 dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0):
+                 dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0,
+                 moe_v12_mode: int = 0, moe_draft_k: int = 4, moe_mass: float = 0.85,
+                 tree_thresh: float = 0.0, tree_b_k: int = 2, dspark_q2: int = 0,
+                 nvfp4a: bool = False):
         self.lock = threading.Lock()
         self.max_ctx = max_ctx
         self.tok_lib = ctypes.CDLL(str(ROOT / "build/libtok_bridge.dylib"))
@@ -365,14 +368,14 @@ class Metal4Runtime:
                 ctypes.c_uint32(attn_q2),
                 ctypes.c_uint32(top_k_core),
             )
-        if accept_delta > 0.0 or any(tk_pass):
+        if accept_delta > 0.0 or any(tk_pass) or dspark_q2 > 0:
             self.eng_lib.inkling_set_accept_delta(
                 self.eng_h,
                 ctypes.c_float(accept_delta),
                 ctypes.c_uint32(tk_pass[0]),
                 ctypes.c_uint32(tk_pass[1]),
                 ctypes.c_uint32(tk_pass[2]),
-                ctypes.c_int(0),
+                ctypes.c_int(1 if dspark_q2 else 0),
             )
         if moe_pool > 0 or moe_asym > 0 or skip_p1_moe > 0 or dspark_lm_q2 > 0 or lm_q2 > 0 or conf_boost > 0.0:
             self.eng_lib.inkling_set_v11(
@@ -384,6 +387,21 @@ class Metal4Runtime:
                 ctypes.c_uint32(lm_q2),
                 ctypes.c_float(conf_boost),
             )
+        if moe_v12_mode > 0:
+            self.eng_lib.inkling_set_v12(
+                self.eng_h,
+                ctypes.c_uint32(moe_v12_mode),
+                ctypes.c_uint32(moe_draft_k),
+                ctypes.c_float(moe_mass),
+            )
+        if tree_thresh > 0.0:
+            self.eng_lib.inkling_set_tree(
+                self.eng_h,
+                ctypes.c_float(tree_thresh),
+                ctypes.c_uint32(tree_b_k),
+            )
+        if nvfp4a:
+            self.eng_lib.inkling_set_nvfp4a(self.eng_h, ctypes.c_int(1))
         self.piece_buf = ctypes.create_string_buffer(256)
 
     def encode(self, text: str) -> list[int]:
@@ -838,11 +856,18 @@ def main():
     ap.add_argument("--attn-q2", type=int, default=0)
     ap.add_argument("--moe-pool", type=int, default=0)
     ap.add_argument("--moe-asym", type=int, default=0)
+    ap.add_argument("--moe-v12-mode", type=int, default=0)
+    ap.add_argument("--moe-draft-k", type=int, default=4)
+    ap.add_argument("--moe-mass", type=float, default=0.85)
     ap.add_argument("--skip-p1-moe", type=int, default=0)
+    ap.add_argument("--dspark-q2", type=int, default=0)
     ap.add_argument("--dspark-lm-q2", type=int, default=0)
     ap.add_argument("--lm-q2", type=int, default=0)
     ap.add_argument("--conf-boost", type=float, default=0.0)
     ap.add_argument("--accept-delta", type=float, default=0.0)
+    ap.add_argument("--tree-thresh", type=float, default=0.0)
+    ap.add_argument("--tree-b-k", type=int, default=2)
+    ap.add_argument("--nvfp4a", action="store_true")
     ap.add_argument("--n-passes", type=int, default=3)
     ap.add_argument("--tau", type=float, default=0.0)
     ap.add_argument("--ngram", action="store_true")
@@ -854,12 +879,15 @@ def main():
         args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram,
         args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
         args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost,
+        args.moe_v12_mode, args.moe_draft_k, args.moe_mass,
+        args.tree_thresh, args.tree_b_k, args.dspark_q2, args.nvfp4a,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
     print(
         f"InklingMetal4 server ready on http://{args.host}:{args.port}/v1 "
-        f"(ctx={args.ctx}, top_k={args.top_k}, moe_q2={args.moe_q2}, moe_asym={args.moe_asym}, "
-        f"delta={args.accept_delta}, conf_boost={args.conf_boost}, n_draft={args.n_draft}, ngram={args.ngram})",
+        f"(ctx={args.ctx}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "
+        f"tree={args.tree_thresh}/{args.tree_b_k}, delta={args.accept_delta}, conf={args.conf_boost}, "
+        f"n_draft={args.n_draft}, ngram={args.ngram})",
         flush=True,
     )
     try:

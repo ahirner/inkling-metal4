@@ -132,3 +132,33 @@ Built from scratch in Objective-C++ & Metal 4 (`engine/gguf.hpp`, `kernels.metal
 | **Strict Exact Argmax (`d=0`)** | `EXP-091` | v11.10 `All24-Q2_S32` + AsymMoE + `smemX256` | **220.53 t/s** | 225.92 t/s | **6.48×** | **5.36×** | 512.7 t/s | `PASS`, 100% exact target argmax |
 | **2×-Repeat Verified v12.1** | `EXP-104` | v12.1 Anti-Echo + ConfWt + `All24-Q2_S16` | **286.73 t/s** | 314.41 t/s | **8.42×** | **6.96×** | 508.6 t/s | `PASS (sim=0.262)`, `<0.8%` var |
 | **Peak Verified Speed** | `EXP-070` | v11.6 `All24-Q2_S16` + AsymMoE + `d=3.25` | **323.03 t/s** | **430.94 t/s** | **9.49×** | **7.84×** | 495.9 t/s | `PASS (sim=0.217)`, `12.66×` peak |
+
+---
+
+## Phase 13–14 (v13.0–v14.5): Rigorous 31-Task Multi-Reasoning Audit, 262K Prefix KV Cache & Production Champion Promotion (EXP-106 .. EXP-111)
+
+### Key Discovery: Throughput Benchmarks vs Real Multi-Step Reasoning (`bench/thorough_eval.py`)
+We built a **31-task apples-to-apples multi-reasoning suite** (`bench/thorough_eval.py`: 28 core tasks + 3 effort-scaling probes across subprocess-executed Python coding, math, logic/state tracing, IFEval, 1.8K-tok long-context, and OpenAI tool calling × 3 reasoning levels `none`/`low`/`high`) and audited **15 full profiles** (465 total runs!).
+- **Critical Finding**: Earlier `v12.1` aggressive configs (`--moe-asym 1` Top-1 drafts + 2-bit `Q2_S16` MoE + `d=3.25`) hit `286–339 tok/s` on short prose/code benchmarks, **but collapsed to `0–1/28 (0–3.6%)` on real multi-step reasoning!** Top-1 drafts poisoned KV caches and 2-bit MoE (`8.9 dB` SQNR) degraded `high`-effort reasoning even at `Top-8`.
+- **Negative Result (`EXP-106`, `v13.0 NF3_S16`)**: Custom 3-bit NormalFloat (`3.50 bpw, 16.33 dB` SQNR) was slower (`22.4 ms` vs `18.6 ms` NVFP4) due to 3 scattered buffers and cut DSpark acceptance (`35.5%` vs `42.9%`) -> **DISCARDED**.
+
+### Breakthroughs That Preserve/Beat Full Reasoning Quality (`v14.5`, Promoted to `local-model`!)
+1. **262,144 Context + 3-Tier Exact Multi-Turn Prefix KV Cache (`ef45b51`)**: Checkpoints ~180 MB of SWA ring buffers (`swa_cap=1040`) + short-conv states + `ds_b_frnn` (`live_tokens`, `ckpt_prompt`, `ckpt_sys`); full-attention KV caches (`9.7 GB` at 262K) are append-only linear. Verified **117× prefill speedup** on 1.6K turns (`53 ms` vs `6,234 ms`) and **713× speedup** on 49.5K-token (>32K) Turn-2 cache hits (`398 ms` prefill / `0.81s` total vs `283.6s` cold).
+2. **100% Bit-Exact 128B-Aligned Split `NVFP4A` + 100%-Lane Tail-Packing (`EXP-107`, `v14.5`)**: Repacks 36B unaligned `block_nvfp4` on GPU into contiguous `uint2` + `uint8` with Gate/Up interleaved adjacently (`1152B` apart vs `1.49 MB`) + packs the `nsb=144 (4×32+16)` and `nsb=72 (2×32+8)` tails across all 32 lanes with 0% idle lanes. Hits **`529.7 GB/s`** on `48× MoE Gate+Up` (**`99.1%` of M5 Max's `534.6 GB/s` hardware peak!**) and **`463.1 GB/s`** on `48× MoE Down` (`4.60 ms → 3.56 ms`), 100% bit-identical (`hash=9832f56606f04215`).
+3. **`SafeHighK 8/3` (`k_moe_router_v12` mode=1)**: Keeps anchor token `b=0` at **100% exact `Top-8`** across all 48 layers while drafts `b≥1` run exact `Top-3` + **free reuse** of all anchor `#1..#8` experts already in the batch union (`~5–6` effective experts/draft, cutting MoE DRAM ~30% without KV poisoning!).
+4. **100% Bit-Exact Constant-`B` Adaptive 2-Branch Speculative Tree (`v14.0–v14.6`)**: Whenever DSpark's `p0` top-2 margin `< 1.5`, swaps the lowest-probability tail draft (`d4_a`) for runner-up `d1_b` at **ZERO extra `B` and ZERO extra MoE DRAM**, with tree-masked attention (`eff_pos`, `eff_kp`), post-slot-0 short-conv branching, and fused GPU Branch-B KV/`tfeats` compaction (`k_compact_tree_kv`, `k_compact_tfeats`).
+
+### Final 31-Task Multi-Reasoning Quality vs Speed Leaderboard (`bench/thorough_eval.py`)
+
+| Profile | Core Acc (28) | Overall (31) | `eff=none` | `eff=low` | `eff=high` | Degen | Mean Decode | Total Wall | Wall vs `llama.cpp` | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`m4_v14_safe8_3_nd4_tree_d0` (v14.5)** | **27/28 (96.4%)** | **30/31 (96.8%)** | **12/12** | **11/11** | **7/8 (87.5%)** | **1** | **136.0 t/s** | **171.1s** | **3.55×** | **PROMOTED DEFAULT `inkling`** |
+| `m4_q4_top8_ds3_d0` (prev default) | 26/28 (92.9%) | 27/31 (87.1%) | 12/12 | 11/11 | 6/8 (75.0%) | 2 | 125.4 t/s | 207.1s | 2.93× | Superseded |
+| `m4_v14_safe8_4_nd3_d0` (v14.5) | 26/28 (92.9%) | 29/31 (93.5%) | 12/12 | 11/11 | 6/8 (75.0%) | 1 | 126.9 t/s | 221.7s | 2.74× | Kept |
+| **`m4_v14_safe8_3_sconf_nd5_tree` (v14.5)** | **25/28 (89.3%)** | **27/31 (87.1%)** | 10/12 | **11/11** | 6/8 (75.0%) | 2 | **145.8 t/s** | **174.7s** | **3.47×** | **PROMOTED `inkling-fast`** |
+| `m4_q8_top8_exact` (Q8 exact) | 25/28 (89.3%) | 27/31 (87.1%) | 12/12 | 11/11 | 5/8 (62.5%) | 2 | 84.5 t/s | 315.6s | 1.92× | Reference |
+| `llama_cpp` (orig `local-model`) | 24/28 (85.7%) | 25/31 (80.6%) | 12/12 | 10/11 | 5/8 (62.5%) | 2 | 46.0 t/s | 607.0s | 1.00× | Baseline (`inkling-llama`) |
+| `m4_q4_top4_ds3_d0` (prev fast) | 24/28 (85.7%) | 27/31 (87.1%) | 12/12 | 11/11 | 4/8 (50.0%) | 0 | 144.4 t/s | 230.0s | 2.64× | Superseded |
+| `m4_v14_safe8_2_nd4_tree_d0` | 24/28 (85.7%) | 27/31 (87.1%) | 11/12 | 11/11 | 5/8 (62.5%) | 1 | 142.0 t/s | 205.9s | 2.95× | Discarded (`<26/28`) |
+| `m4_nvfp4_top3` (`--moe-asym 1`) | 1/28 (3.6%) | 1/31 (3.2%) | 1/12 | 0/11 | 0/8 (0.0%) | 24 | 259.4 t/s | 210.5s | — | Broken on reasoning |
+| `m4_fast_v12_1` (`Q2 + asym + d3.25`) | 0/28 (0.0%) | 0/31 (0.0%) | 0/12 | 0/11 | 0/8 (0.0%) | 26 | 339.8 t/s | 160.1s | — | Broken on reasoning |

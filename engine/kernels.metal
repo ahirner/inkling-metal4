@@ -969,6 +969,7 @@ struct ConvParams {
     uint has_dyn;
     uint n_heads;
     float out_scale;
+    uint branch_b_start;
 };
 
 kernel void k_fused_shortconv(
@@ -1019,6 +1020,7 @@ struct QKVRParams {
     float eps;
     float log_floor;
     float log_alpha;
+    uint branch_b_start;
 };
 
 kernel void k_fused_qkvr_prep(
@@ -1035,9 +1037,10 @@ kernel void k_fused_qkvr_prep(
     ushort lane [[thread_index_in_simdgroup]])
 {
     const uint hid = tgp.x, b = tgp.y, pos = p.pos0 + b;
+    const uint eff_pos = (p.branch_b_start > 0 && b >= p.branch_b_start) ? (p.pos0 + 1 + (b - p.branch_b_start)) : pos;
     float tau = 1.0f;
     if (!p.is_swa) {
-        tau = 1.0f + p.log_alpha * log(max(1.0f, float(pos + 1) / p.log_floor));
+        tau = 1.0f + p.log_alpha * log(max(1.0f, float(eff_pos + 1) / p.log_floor));
     }
 
     if (hid < 24) {
@@ -1079,6 +1082,7 @@ struct AttnParams {
     uint kv_capacity;
     uint rel_extent;
     float kq_scale;
+    uint branch_b_start;
 };
 
 kernel void k_fused_attn_decode(
@@ -1096,7 +1100,9 @@ kernel void k_fused_attn_decode(
     ushort sg   [[simdgroup_index_in_threadgroup]])
 {
     const uint h = tgp.x, b = tgp.y, hk = h / 3, pos = p.pos0 + b;
-    const uint p_start = (p.is_swa && pos >= p.swa_window) ? (pos - p.swa_window + 1) : 0;
+    const bool in_b = (p.branch_b_start > 0 && b >= p.branch_b_start);
+    const uint eff_pos = in_b ? (p.pos0 + 1 + (b - p.branch_b_start)) : pos;
+    const uint p_start = (p.is_swa && eff_pos >= p.swa_window) ? (eff_pos - p.swa_window + 1) : 0;
 
     float4 qv = *(device const float4*)(Q + (uint64_t(b) * 24 + h) * 128 + lane * 4) * p.kq_scale;
     threadgroup float sh_r[16];
@@ -1108,10 +1114,12 @@ kernel void k_fused_attn_decode(
     float4 o_local = float4(0.0f);
 
     for (uint kp = p_start + sg; kp <= pos; kp += 4) {
+        if (in_b && kp > p.pos0 && kp < p.pos0 + p.branch_b_start) continue;
         uint slot = p.is_swa ? (kp % p.kv_capacity) : kp;
         float4 kv = float4(*(device const half4*)(K_cache + (uint64_t(slot) * 8 + hk) * 128 + lane * 4));
         float score = simd_sum(dot(qv, kv));
-        uint dist = pos - kp;
+        uint eff_kp = (in_b && kp >= p.pos0 + p.branch_b_start) ? (p.pos0 + 1 + (kp - (p.pos0 + p.branch_b_start))) : kp;
+        uint dist = eff_pos - eff_kp;
         if (dist < p.rel_extent) {
             float rb = (lane < 16) ? (rel_bias[uint64_t(dist) * 16 + lane] * sh_r[lane]) : 0.0f;
             score += simd_sum(rb);
