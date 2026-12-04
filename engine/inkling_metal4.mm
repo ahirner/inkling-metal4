@@ -206,9 +206,27 @@ public:
     uint32_t cfg_top_k = 8, cfg_top_k_core = 0, cfg_tk_p0 = 0, cfg_tk_p1 = 0, cfg_tk_p2 = 0, cfg_moe_pool = 0, cfg_moe_asym = 0, cfg_skip_p1_moe = 0;
     uint32_t cfg_n_passes = 3, cfg_n_draft = 4;
     float    cfg_tau = 0.0f, cfg_accept_delta = 0.0f, cfg_conf_boost = 0.0f;
-    bool     cfg_ngram = false;
+    bool     cfg_ngram = false, cfg_prefix_cache = true;
     bool     cfg_dspark_q2 = false, cfg_dspark_lm_q2 = false, cfg_lm_q2 = false;
     double   last_gpu_ms = 0.0;
+
+    // Exact multi-turn prefix KV cache: full-attention KV caches are linear append-only,
+    // so checkpointing only SWA ring buffers + short-conv states + ds_b_frnn (~180 MB)
+    // enables bit-exact prefix rollback & reuse in ~1-2 ms!
+    struct PrefixCkpt {
+        std::vector<int32_t> tokens;
+        std::vector<uint8_t> swa_kv;
+        std::vector<uint8_t> conv_state;
+        std::vector<float>   ds_frnn;
+        int32_t next_tok = 0;
+        bool has_next_tok = false;
+        bool dspark_synced = false;
+        bool valid = false;
+    };
+    std::vector<int32_t> live_tokens;
+    bool live_dspark_synced = false;
+    PrefixCkpt ckpt_prompt; // End of previous prompt prefill (matches when client strips <think>)
+    PrefixCkpt ckpt_sys;    // End of shared system/tool prefix (matches across different user queries)
 
     TensorRef refFrom(const GGUFFile& g, const std::string& name, bool required = true) {
         TensorRef tr;
@@ -888,10 +906,93 @@ public:
 
     void reset() {
         cur_pos = 0;
+        live_tokens.clear();
+        live_dspark_synced = false;
+        ckpt_prompt.valid = false;
+        ckpt_sys.valid = false;
         std::memset(b_conv_k_all.contents,    0, b_conv_k_all.length);
         std::memset(b_conv_v_all.contents,    0, b_conv_v_all.length);
         std::memset(b_conv_attn_all.contents, 0, b_conv_attn_all.length);
         std::memset(b_conv_mlp_all.contents,  0, b_conv_mlp_all.length);
+    }
+
+    size_t swaSnapshotBytes() const {
+        size_t tot = 0;
+        for (uint32_t s = 0; s < N_SLOTS; ++s) {
+            uint32_t ip = (s < N_PHYS) ? s : (CORE_START + (s - N_PHYS) % (CORE_END - CORE_START));
+            if (layers[ip].is_swa) tot += k_cache[s].length + v_cache[s].length;
+        }
+        if (has_dspark) {
+            for (uint32_t i = 0; i < DS_LAYERS; ++i) {
+                if (ds_layers[i].is_swa) tot += ds_k_cache[i].length + ds_v_cache[i].length;
+            }
+        }
+        return tot;
+    }
+
+    size_t convSnapshotBytes() const {
+        return b_conv_k_all.length + b_conv_v_all.length + b_conv_attn_all.length + b_conv_mlp_all.length;
+    }
+
+    void saveCheckpoint(PrefixCkpt& ck, const int32_t* toks, size_t n_toks, bool ds_sync, bool has_nxt = false, int32_t nxt = 0) {
+        ck.tokens.assign(toks, toks + n_toks);
+        ck.swa_kv.resize(swaSnapshotBytes());
+        uint8_t* dst = ck.swa_kv.data();
+        for (uint32_t s = 0; s < N_SLOTS; ++s) {
+            uint32_t ip = (s < N_PHYS) ? s : (CORE_START + (s - N_PHYS) % (CORE_END - CORE_START));
+            if (!layers[ip].is_swa) continue;
+            std::memcpy(dst, k_cache[s].contents, k_cache[s].length); dst += k_cache[s].length;
+            std::memcpy(dst, v_cache[s].contents, v_cache[s].length); dst += v_cache[s].length;
+        }
+        if (has_dspark) {
+            for (uint32_t i = 0; i < DS_LAYERS; ++i) {
+                if (!ds_layers[i].is_swa) continue;
+                std::memcpy(dst, ds_k_cache[i].contents, ds_k_cache[i].length); dst += ds_k_cache[i].length;
+                std::memcpy(dst, ds_v_cache[i].contents, ds_v_cache[i].length); dst += ds_v_cache[i].length;
+            }
+        }
+        ck.conv_state.resize(convSnapshotBytes());
+        uint8_t* cd = ck.conv_state.data();
+        std::memcpy(cd, b_conv_k_all.contents,    b_conv_k_all.length);    cd += b_conv_k_all.length;
+        std::memcpy(cd, b_conv_v_all.contents,    b_conv_v_all.length);    cd += b_conv_v_all.length;
+        std::memcpy(cd, b_conv_attn_all.contents, b_conv_attn_all.length); cd += b_conv_attn_all.length;
+        std::memcpy(cd, b_conv_mlp_all.contents,  b_conv_mlp_all.length);
+        if (has_dspark && ds_sync && ds_b_frnn) {
+            ck.ds_frnn.resize(D);
+            std::memcpy(ck.ds_frnn.data(), ds_b_frnn.contents, D * sizeof(float));
+        } else {
+            ck.ds_frnn.clear();
+        }
+        ck.has_next_tok = has_nxt;
+        ck.next_tok = nxt;
+        ck.dspark_synced = ds_sync;
+        ck.valid = true;
+    }
+
+    void restoreCheckpoint(const PrefixCkpt& ck) {
+        const uint8_t* src = ck.swa_kv.data();
+        for (uint32_t s = 0; s < N_SLOTS; ++s) {
+            uint32_t ip = (s < N_PHYS) ? s : (CORE_START + (s - N_PHYS) % (CORE_END - CORE_START));
+            if (!layers[ip].is_swa) continue;
+            std::memcpy(k_cache[s].contents, src, k_cache[s].length); src += k_cache[s].length;
+            std::memcpy(v_cache[s].contents, src, v_cache[s].length); src += v_cache[s].length;
+        }
+        if (has_dspark) {
+            for (uint32_t i = 0; i < DS_LAYERS; ++i) {
+                if (!ds_layers[i].is_swa) continue;
+                std::memcpy(ds_k_cache[i].contents, src, ds_k_cache[i].length); src += ds_k_cache[i].length;
+                std::memcpy(ds_v_cache[i].contents, src, ds_v_cache[i].length); src += ds_v_cache[i].length;
+            }
+        }
+        const uint8_t* cs = ck.conv_state.data();
+        std::memcpy(b_conv_k_all.contents,    cs, b_conv_k_all.length);    cs += b_conv_k_all.length;
+        std::memcpy(b_conv_v_all.contents,    cs, b_conv_v_all.length);    cs += b_conv_v_all.length;
+        std::memcpy(b_conv_attn_all.contents, cs, b_conv_attn_all.length); cs += b_conv_attn_all.length;
+        std::memcpy(b_conv_mlp_all.contents,  cs, b_conv_mlp_all.length);
+        if (has_dspark && !ck.ds_frnn.empty() && ds_b_frnn) {
+            std::memcpy(ds_b_frnn.contents, ck.ds_frnn.data(), D * sizeof(float));
+        }
+        cur_pos = (uint32_t)ck.tokens.size();
     }
 
     void encodeGemvBuf(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> wbuf, const TensorRef& W,
@@ -2396,13 +2497,13 @@ public:
         int32_t generated_tokens = 0;
         int32_t draft_n = 0;
         int32_t draft_accepted = 0;
+        int32_t cached_tokens = 0;
     };
 
     typedef int (*TokenCB)(const int32_t* tokens, int n_tokens, void* user_data);
 
     void generateStream(const int32_t* prompt_tokens, int n_prompt, int max_tokens,
                         int32_t eos_id, int32_t eot_id, TokenCB cb, void* ud, GenStats* st) {
-        reset();
         if (n_prompt <= 0) return;
         if ((uint32_t)n_prompt + 8u >= full_ctx) {
             throw std::runtime_error("Prompt length exceeds engine max_ctx (" + std::to_string(n_prompt) + " >= " + std::to_string(full_ctx) + ")");
@@ -2410,20 +2511,99 @@ public:
         int safe_max = std::min<int>(max_tokens, (int)(full_ctx - (uint32_t)n_prompt - 8u));
         if (safe_max <= 0) return;
         max_tokens = safe_max;
+
         auto tp0 = std::chrono::high_resolution_clock::now();
         int32_t next_tok = 0;
         bool use_ds = has_dspark && cfg_n_draft > 0;
-        for (int i = 0; i < n_prompt; ) {
-            uint32_t chunk = (uint32_t)std::min<int>(8, n_prompt - i);
-            bool last = (i + (int)chunk == n_prompt);
-            int32_t outs[8];
-            uint32_t pos0 = cur_pos;
-            forwardBatch(prompt_tokens + i, chunk, outs, last, false);
-            if (use_ds) {
-                dsparkInjectAndDraft(chunk, pos0, 0, 0, 0, nullptr);
+        int start_pos = 0;
+        bool exact_prompt_hit = false;
+
+        if (cfg_prefix_cache) {
+            auto prefix_match = [&](const std::vector<int32_t>& ref) -> bool {
+                if (ref.empty() || (int)ref.size() > n_prompt) return false;
+                return std::memcmp(ref.data(), prompt_tokens, ref.size() * sizeof(int32_t)) == 0;
+            };
+            // Pick deepest valid exact-prefix state (0=cold, 1=live, 2=ckpt_prompt, 3=ckpt_sys)
+            int best_src = 0;
+            int best_len = 0;
+            if (live_dspark_synced == use_ds && !live_tokens.empty() && (int)live_tokens.size() < n_prompt &&
+                (int)live_tokens.size() == (int)cur_pos && prefix_match(live_tokens)) {
+                best_src = 1;
+                best_len = (int)live_tokens.size();
             }
-            if (last) next_tok = outs[chunk - 1];
-            i += (int)chunk;
+            if (ckpt_prompt.valid && ckpt_prompt.dspark_synced == use_ds && prefix_match(ckpt_prompt.tokens)) {
+                int len = (int)ckpt_prompt.tokens.size();
+                if ((len < n_prompt || (len == n_prompt && ckpt_prompt.has_next_tok)) && len > best_len) {
+                    best_src = 2;
+                    best_len = len;
+                }
+            }
+            if (ckpt_sys.valid && ckpt_sys.dspark_synced == use_ds && prefix_match(ckpt_sys.tokens)) {
+                int len = (int)ckpt_sys.tokens.size();
+                if (len < n_prompt && len > best_len) {
+                    best_src = 3;
+                    best_len = len;
+                }
+            }
+
+            if (best_src == 1) {
+                start_pos = best_len;
+                // Keep checkpoints whose prefix <= start_pos intact!
+                if (ckpt_prompt.valid && (int)ckpt_prompt.tokens.size() > start_pos) ckpt_prompt.valid = false;
+                if (ckpt_sys.valid    && (int)ckpt_sys.tokens.size()    > start_pos) ckpt_sys.valid = false;
+            } else if (best_src == 2) {
+                restoreCheckpoint(ckpt_prompt);
+                start_pos = best_len;
+                if (start_pos == n_prompt) {
+                    exact_prompt_hit = true;
+                    next_tok = ckpt_prompt.next_tok;
+                }
+                if (ckpt_sys.valid && (int)ckpt_sys.tokens.size() > start_pos) ckpt_sys.valid = false;
+            } else if (best_src == 3) {
+                restoreCheckpoint(ckpt_sys);
+                start_pos = best_len;
+                ckpt_prompt.valid = false;
+            } else {
+                reset();
+            }
+        } else {
+            reset();
+        }
+
+        // Identify shared system/tools prefix boundary (first <|message_user|>=200000 after >=128 tokens)
+        int sys_snap_pos = -1;
+        if (cfg_prefix_cache && (!ckpt_sys.valid || (int)ckpt_sys.tokens.size() > start_pos)) {
+            for (int k = 128; k < n_prompt - 8; ++k) {
+                if (prompt_tokens[k] == 200000) { // <|message_user|>
+                    sys_snap_pos = k;
+                    break;
+                }
+            }
+        }
+
+        if (!exact_prompt_hit) {
+            for (int i = start_pos; i < n_prompt; ) {
+                int max_step = n_prompt - i;
+                if (sys_snap_pos > i && sys_snap_pos - i < 8) {
+                    max_step = sys_snap_pos - i;
+                }
+                uint32_t chunk = (uint32_t)std::min<int>(8, max_step);
+                bool last = (i + (int)chunk == n_prompt);
+                int32_t outs[8];
+                uint32_t pos0 = cur_pos;
+                forwardBatch(prompt_tokens + i, chunk, outs, last, false);
+                if (use_ds) {
+                    dsparkInjectAndDraft(chunk, pos0, 0, 0, 0, nullptr);
+                }
+                if (last) next_tok = outs[chunk - 1];
+                i += (int)chunk;
+                if (cfg_prefix_cache && sys_snap_pos > 0 && i == sys_snap_pos) {
+                    saveCheckpoint(ckpt_sys, prompt_tokens, (size_t)i, use_ds, false, 0);
+                }
+            }
+            if (cfg_prefix_cache && n_prompt >= 32) {
+                saveCheckpoint(ckpt_prompt, prompt_tokens, (size_t)n_prompt, use_ds, true, next_tok);
+            }
         }
         auto tp1 = std::chrono::high_resolution_clock::now();
 
@@ -2545,7 +2725,12 @@ public:
                 int rb_idx = (n_commit < k_use + 1) ? (int)(n_commit - 1) : -1;
                 cur_pos = pos_anchor + n_commit;
                 if (stop) {
-                    if (rb_idx >= 0) rollbackConvStates((uint32_t)rb_idx);
+                    if (cfg_prefix_cache) {
+                        // Keep DSpark KV + conv states synchronized at cur_pos for exact multi-turn reuse!
+                        dsparkInjectAndDraft(n_commit, pos_anchor, hist.back(), cur_pos, 0, nullptr, nullptr, rb_idx);
+                    } else if (rb_idx >= 0) {
+                        rollbackConvStates((uint32_t)rb_idx);
+                    }
                     break;
                 }
                 next_from_ngram = false; next_ng_k = 0;
@@ -2556,6 +2741,14 @@ public:
                 dsparkInjectAndDraft(n_commit, pos_anchor, hist.back(), cur_pos, next_from_ngram ? 0 : max_k, drafts, margins, rb_idx);
             }
         }
+        // Record exact live KV state [0 .. cur_pos-1] for zero-copy next-turn continuation
+        if (cfg_prefix_cache && cur_pos <= hist.size()) {
+            live_tokens.assign(hist.begin(), hist.begin() + cur_pos);
+            live_dspark_synced = use_ds;
+        } else {
+            live_tokens.clear();
+            live_dspark_synced = false;
+        }
         auto td1 = std::chrono::high_resolution_clock::now();
         if (st) {
             st->prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
@@ -2564,6 +2757,7 @@ public:
             st->generated_tokens = n_gen;
             st->draft_n = draft_n;
             st->draft_accepted = draft_acc;
+            st->cached_tokens = start_pos;
         }
     }
 };
@@ -2612,6 +2806,9 @@ void inkling_set_v11(void* h, uint32_t moe_pool, uint32_t moe_asym, uint32_t ski
     eng->cfg_lm_q2 = (lm_q2 != 0);
     eng->cfg_conf_boost = conf_boost;
     if (lm_q2 != 0) eng->quantizeLMQ2();
+}
+void inkling_set_cache(void* h, int enable) {
+    ((InklingMetal4Engine*)h)->cfg_prefix_cache = (enable != 0);
 }
 int inkling_generate(void* h, const int32_t* prompt_tokens, int n_prompt, int max_tokens,
                      int32_t eos_id, int32_t eot_id, InklingMetal4Engine::TokenCB cb, void* ud,

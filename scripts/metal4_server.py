@@ -60,6 +60,7 @@ class InklingGenStats(ctypes.Structure):
         ("generated_tokens", ctypes.c_int32),
         ("draft_n", ctypes.c_int32),
         ("draft_accepted", ctypes.c_int32),
+        ("cached_tokens", ctypes.c_int32),
     ]
 
 
@@ -407,10 +408,12 @@ def _make_timings(stats: InklingGenStats) -> dict:
     pred_n = stats.generated_tokens
     dec_s = stats.decode_ms / 1000.0
     pre_s = stats.prefill_ms / 1000.0
+    eval_prompt_n = max(stats.prompt_tokens - stats.cached_tokens, 0)
     pred_tps = (max(pred_n - 1, 1) / dec_s) if dec_s > 0 else 0.0
-    pre_tps = (stats.prompt_tokens / pre_s) if pre_s > 0 else 0.0
+    pre_tps = (eval_prompt_n / pre_s) if (pre_s > 0 and eval_prompt_n > 0) else 0.0
     return {
-        "prompt_n": stats.prompt_tokens,
+        "cache_n": stats.cached_tokens,
+        "prompt_n": eval_prompt_n,
         "prompt_ms": round(stats.prefill_ms, 2),
         "prompt_per_second": round(pre_tps, 2),
         "predicted_n": pred_n,
@@ -592,6 +595,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     return 0
 
                 with rt.lock:
+                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
                     rc = rt.eng_lib.inkling_generate(
                         rt.eng_h, p_arr, len(prompt_ids), max_tokens,
                         TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
@@ -639,6 +643,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     return 0
 
                 with rt.lock:
+                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
                     rc = rt.eng_lib.inkling_generate(
                         rt.eng_h, p_arr, len(prompt_ids), max_tokens,
                         TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
@@ -741,6 +746,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     return 0
 
                 with rt.lock:
+                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
                     rt.eng_lib.inkling_generate(
                         rt.eng_h, p_arr, len(prompt_ids), max_tokens,
                         TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
@@ -790,6 +796,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 return 0
 
             with rt.lock:
+                rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
                 rt.eng_lib.inkling_generate(
                     rt.eng_h, p_arr, len(prompt_ids), max_tokens,
                     TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
