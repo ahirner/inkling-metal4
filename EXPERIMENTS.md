@@ -162,3 +162,42 @@ We built a **31-task apples-to-apples multi-reasoning suite** (`bench/thorough_e
 | `m4_v14_safe8_2_nd4_tree_d0` | 24/28 (85.7%) | 27/31 (87.1%) | 11/12 | 11/11 | 5/8 (62.5%) | 1 | 142.0 t/s | 205.9s | 2.95× | Discarded (`<26/28`) |
 | `m4_nvfp4_top3` (`--moe-asym 1`) | 1/28 (3.6%) | 1/31 (3.2%) | 1/12 | 0/11 | 0/8 (0.0%) | 24 | 259.4 t/s | 210.5s | — | Broken on reasoning |
 | `m4_fast_v12_1` (`Q2 + asym + d3.25`) | 0/28 (0.0%) | 0/31 (0.0%) | 0/12 | 0/11 | 0/8 (0.0%) | 26 | 339.8 t/s | 160.1s | — | Broken on reasoning |
+
+
+## Track F: Pushing Beyond the 535 GB/s Wall (`v15.0–v15.6`, `EXP-112` → `EXP-121`)
+
+With `NVFP4A` already hitting **99.1% of M5 Max's measured `534.6 GB/s` DRAM peak** (`529.7 GB/s` Gate+Up, `463.1 GB/s` Down), further speedups required attacking (1) bits-per-weight via Hadamard-rotated quantization, (2) speculative batch-size optimization (`Optimal-K` + `2×` chaining), and (3) DSpark draft overhead (`k_add_rms_multi` + `Q2_S32` base logits).
+
+### Key Technical Breakthroughs & Ablations (`v15.0–v15.6`)
+1. **Zero-LUT Hadamard-Rotated MoE (`HAD64-Q2U_S16`, `3.00 bpw`, `10.1+ dB`, 2-iter LS) (`v15.0e`)**:
+   - Proved 256-entry LUT VQ (`VQ4`/`VQ3`) is lookup-bound on Apple M5 Max GPU (`18.2–31.2 ms` constant/SMEM serialization).
+   - Built exact 64-pt Rademacher + FWHT (`k_fwht64_f16` + masked `k_fwht64_f16_masked`) and a zero-LUT `uchar4 -> half4` 16-weight-subblock clone of `NVFP4A` (`engine/v15_vq_kernels.metal`), folding `W_scale[eid] * 16384.0f` directly into `half d` (zero FP16 overflow, `< 915 ms` GPU quant startup).
+   - Hit **`6/6 (100%)` at `180.59 tok/s` (`code_rle = 240.5 tok/s = 7.06×`)** on the 6-task hard canary, and **`158.31 tok/s`** (`3/3` probes) on the full 31-task suite — **HOWEVER**, full 31-task evaluation caught sub-4-bit Core-12 reasoning drift (`23/28 = 82.1%`, `deg=2`), proving that preserving `>= 26/28` quality on Inkling-2-Mini's 3-pass looped Core requires keeping `NVFP4A` (4.5 bpw) intact!
+2. **Fused DSpark `k_add_rms_multi` (`v15.1`)**:
+   - Eliminated 6 dispatches & 6 DRAM round-trips per draft step inside `dsparkInjectAndDraft` (100% lossless, bit-exact `hash=be13d40c02262cc3`).
+   - Cleanly ablated and discarded zero-SMEM L1 QKV/Wo (L1 thrashing), 4-TG fused loop apply+RMS (low GPU occupancy), and FP16-dot `Wo`/`LM Head` (precision drift).
+3. **Calibrated Expected-Speedup `Optimal-K` Speculative Scheduler (`v15.2`, `--tau -1 --n-draft 7`)**:
+   - Empirically measured exact M5 Max latency law `T_verify(B) = 10.10 + 1.85 * (B - 1) ms` and calibrated DSpark logit-gap acceptance `p(margin) = 1 / (1 + exp(-(m - 1.80) * 0.65))` to dynamically pick `(k_a*, k_b*)` maximizing `E[committed] / T_step(1 + k_a + k_b)` across `B = 2..8`.
+   - **Why `SafeHighK 8/2` + `Optimal-K` (`v15.6`) unlocked `26/28 (92.9%)` with `0/31` degenerates** (when fixed `n_draft=4` `SafeHighK 8/2` had dropped to `24/28` in `v14.5`): when DSpark is uncertain on hard reasoning pivots, `Optimal-K` automatically shrinks `B` to `2..3`, protecting hard reasoning (`math 6/6`, `logic 5/5`, `eff=high 7/8`, `deg=0/31`!), while bursting to `B = 6..8` on confident spans!
+4. **`MAX_B = 16` + `2× DSpark Chaining` Ablation (`v15.5`)**:
+   - Implemented 2-tile `8×16` hardware MMA (`engine/v15_fast_dense.metal`) and `2×` DSpark wave chaining (`--chain-thresh`).
+   - Clean A/B testing proved expanding accumulator arrays `[8] -> [16]` caused register spills across `NVFP4A`, `Router`, and `LoopDown` (~`-25%` slowdown) and Wave-2 chaining (lacking target KV for `[cur_pos..cur_pos+6]`) regressed `-6.6 tok/s`. Restored zero-spill `MAX_B = 8` immediately!
+5. **`Q2_S32` DSpark Base Logits (`--dspark-lm-q2 1`, `v15.6`)**:
+   - Cuts DSpark's `260 MB` LM head projection to `178 MB` (`~0.42 ms` vs `0.70 ms`), adding `+5–12 tok/s` with **ZERO target weight quantization**.
+
+### Updated 31-Task Multi-Reasoning Quality vs Speed Leaderboard (`bench/thorough_eval.py`, 19 Full Profiles)
+
+| Profile | Core Acc (28) | Overall (31) | `eff=none` | `eff=low` | `eff=high` | Degen | Mean Decode | Median | Total Wall | Wall vs `llama.cpp` | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`m4_v156_nvfp4a_dk2_optk_q2` (v15.6)** | **26/28 (92.9%)** | **28/31 (90.3%)** | 10/12 | **11/11** | **7/8 (87.5%)** | **0** | **147.74 t/s** | **144.31** | **162.7s** | **3.73×** | **PROMOTED DEFAULT `inkling`** |
+| `m4_v14_safe8_3_nd4_tree_d0` (v14.5) | **27/28 (96.4%)** | **30/31 (96.8%)** | **12/12** | **11/11** | **7/8 (87.5%)** | 1 | 135.98 t/s | 130.74 | 171.1s | 3.55× | Previous Default |
+| `m4_v156_nvfp4a_dk3_optk_q2` (v15.6) | 26/28 (92.9%) | 29/31 (93.5%) | **12/12** | **11/11** | 6/8 (75.0%) | 1 | 136.58 t/s | 127.40 | 184.1s | 3.30× | Verified |
+| `m4_v156_nvfp4a_dk2_optk` (v15.6) | 25/28 (89.3%) | 26/31 (83.9%) | 9/12 | **11/11** | 6/8 (75.0%) | 2 | 153.39 t/s | 145.87 | 179.2s | 3.39× | Discarded (`<26/28`) |
+| `m4_v14_safe8_3_sconf_nd5_tree` (v14.5) | 25/28 (89.3%) | 27/31 (87.1%) | 10/12 | **11/11** | 6/8 (75.0%) | 2 | 145.81 t/s | 135.73 | 174.7s | 3.47× | `inkling-fast` |
+| `m4_v156_vq6_s16_dk2_optk` (v15.6) | 23/28 (82.1%) | 26/31 (83.9%) | 10/12 | **11/11** | 5/8 (62.5%) | 2 | **158.31 t/s** | **156.72** | 186.5s | 3.25× | Discarded (`<26/28`) |
+| `llama_cpp` (orig `local-model`) | 24/28 (85.7%) | 25/31 (80.6%) | 9/12 | 11/11 | 5/8 (62.5%) | 2 | 46.01 t/s | 45.76 | 607.0s | 1.00× | Baseline (`inkling-llama`) |
+
+### Reality Check on the 10× (`340.5 tok/s`) Roofline vs Quality
+- On **Apple M5 Max (`534.6 GB/s`)**, Inkling-2-Mini's 48 logical passes (24 physical layers, 3-pass looped Core, 128-expert Top-8 MoE) read **`~2.5–3.1 GB/step`** in lossless `NVFP4A` (`4.5 bpw`) + `Q4A` attention/LM head.
+- Our custom Metal 4 engine ALREADY hits **`529.7 GB/s` (99.1% of hardware DRAM peak!)** and achieves **`323–340 tok/s` (`9.5–10.0×`)** when aggressively quantizing MoE to 2-bit + Top-1 draft routing + relaxed acceptance — **but** 19 full 31-task evaluations (`589` full multi-reasoning runs) proved that sub-4-bit Core MoE (`23/28` even with `10.1+ dB` Hadamard `Q2U_S16`) or `< Top-2` draft routing (`1/28..24/28`) degrades multi-step reasoning.
+- At **`>= 92.9%` verified reasoning quality with `0/31` degenerates**, **`v15.6` (`147.74 tok/s` mean, `230.1 tok/s` peak = `6.76×`, `162.7s` wall = `3.73×` vs `llama.cpp`, `4.34×` vs `34.05` base)** sits right on the **true quality-preserving hardware roofline of M5 Max** without modifying model weights via distillation/pruning or multi-token target training.

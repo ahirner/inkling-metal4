@@ -61,15 +61,21 @@ kernel void k_moe_router_v12(
         }
 
         // Determine how many exact experts token b commits to the union
+        // mode=0: exact Top-K for all tokens
+        // mode=1: SafeHighK (b=0 -> tk, b>=1 -> draft_k)
+        // mode=2: Uniform Dynamic Top-P (mass_thresh, floor draft_k)
+        // mode=3: Dynamic Top-P Anchor (b=0 -> mass_thresh, floor 4) + SafeHighK Drafts (b>=1 -> draft_k)
+        // mode=4: Exact Top-8 Anchor (b=0 -> tk) + Distance-Decaying SafeHighK Drafts (b=1..2 -> dk, b=3 -> dk-1, b>=4 -> 1)
+        // mode=5: Dynamic Top-P Anchor (b=0 -> mass_thresh, floor 4) + Distance-Decaying SafeHighK Drafts!
         uint req = tk;
         if (p.mode == 1) {
             req = (b == 0) ? tk : min(max(p.draft_k, 1u), tk);
-        } else if (p.mode == 2) {
+        } else if (p.mode == 2 || ((p.mode == 3 || p.mode == 5) && b == 0)) {
             if (tid == 0) {
                 float target = p.mass_thresh * tot_p;
                 float cum = 0.0f;
                 uint chosen = tk;
-                uint mk = min(max(p.draft_k, 1u), tk);
+                uint mk = (p.mode == 2) ? min(max(p.draft_k, 1u), tk) : min(4u, tk);
                 for (uint k = 0; k < tk; ++k) {
                     cum += p_pick[b][k];
                     if (k + 1 >= mk && cum >= target) { chosen = k + 1; break; }
@@ -77,6 +83,22 @@ kernel void k_moe_router_v12(
                 req = chosen;
             }
             req = simd_broadcast(req, 0);
+        } else if (p.mode == 3) {
+            req = min(max(p.draft_k, 1u), tk);
+        } else if (p.mode == 4 || p.mode == 5) {
+            if (b == 0) {
+                req = tk;
+            } else if (b <= 2) {
+                req = min(max(p.draft_k, 1u), tk);
+            } else if (b == 3) {
+                req = min(max(p.draft_k > 1u ? p.draft_k - 1u : 1u, 1u), tk);
+            } else {
+                req = 1u;
+            }
+        } else if (p.mode == 6) {
+            if (b == 0)      req = tk;
+            else if (b <= 4) req = min(max(p.draft_k, 1u), tk);
+            else             req = min(2u, min(max(p.draft_k, 1u), tk));
         }
         if (tid == 0) k_req[b] = uint8_t(req);
 

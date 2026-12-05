@@ -327,7 +327,7 @@ class Metal4Runtime:
                  dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0,
                  moe_v12_mode: int = 0, moe_draft_k: int = 4, moe_mass: float = 0.85,
                  tree_thresh: float = 0.0, tree_b_k: int = 2, dspark_q2: int = 0,
-                 nvfp4a: bool = False):
+                 nvfp4a: bool = False, moe_vq: int = 0, chain_thresh: float = 0.0):
         self.lock = threading.Lock()
         self.max_ctx = max_ctx
         self.tok_lib = ctypes.CDLL(str(ROOT / "build/libtok_bridge.dylib"))
@@ -400,6 +400,10 @@ class Metal4Runtime:
                 ctypes.c_float(tree_thresh),
                 ctypes.c_uint32(tree_b_k),
             )
+        if moe_vq > 0:
+            self.eng_lib.inkling_set_vq(self.eng_h, ctypes.c_uint32(moe_vq))
+        if chain_thresh > 0.0:
+            self.eng_lib.inkling_set_chain(self.eng_h, ctypes.c_float(chain_thresh))
         if nvfp4a:
             self.eng_lib.inkling_set_nvfp4a(self.eng_h, ctypes.c_int(1))
         self.piece_buf = ctypes.create_string_buffer(256)
@@ -868,6 +872,8 @@ def main():
     ap.add_argument("--tree-thresh", type=float, default=0.0)
     ap.add_argument("--tree-b-k", type=int, default=2)
     ap.add_argument("--nvfp4a", action="store_true")
+    ap.add_argument("--moe-vq", type=int, default=0)
+    ap.add_argument("--chain-thresh", type=float, default=0.0)
     ap.add_argument("--n-passes", type=int, default=3)
     ap.add_argument("--tau", type=float, default=0.0)
     ap.add_argument("--ngram", action="store_true")
@@ -880,7 +886,7 @@ def main():
         args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
         args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost,
         args.moe_v12_mode, args.moe_draft_k, args.moe_mass,
-        args.tree_thresh, args.tree_b_k, args.dspark_q2, args.nvfp4a,
+        args.tree_thresh, args.tree_b_k, args.dspark_q2, args.nvfp4a, args.moe_vq, args.chain_thresh,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
     print(

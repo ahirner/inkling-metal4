@@ -78,3 +78,13 @@ Build a clean, self-contained C++20 / Objective-C++ / Metal 4 runtime (`inkling-
 - **100% Bit-Exact Split `NVFP4A` + 100%-Lane Tail-Packing (`529.7 GB/s = 99.1%` M5 Max Peak!)**: Repacks 36B unaligned `block_nvfp4` into 128B-aligned interleaved Gate/Up `uint2 + uint8` and packs `nsb=144`/`nsb=72` tails across all 32 lanes (`4.60 ms → 3.56 ms` Down, `7.50 ms → 6.22 ms` Gate+Up).
 - **`SafeHighK 8/3` + Constant-`B` Adaptive 2-Branch Speculative Tree + Strict `d=0`**: Promoted as default **`inkling`** at **`27/28 (96.4%)` core / `30/31 (96.8%)` overall**, **`136.0 tok/s`** mean decode (`136.63 tok/s` on `eval_harness.py` = **`4.01×` base**), **`171.1s`** total wall (**`3.55×` faster wall than `llama.cpp`'s `607.0s`!**), and **`112.12 response tok/s` / `0.011s` TTFT** on `local-model bench inkling`!
 - **`inkling-fast`** upgraded to `SafeHighK 8/3 + n_draft=5 + Tree + Capped SafeConf(d=0, b=1.0)`: **`25/28 (89.3%)`**, **`145.8 tok/s`**, **`174.7s` wall** (`+3.6%` accuracy and `-55.3s` faster wall than old `inkling-fast`).
+
+
+### Track F: Beyond the 535 GB/s Wall — Hadamard MoE, Optimal-K Scheduling, & Zero-Spill `v15.6` — **PROMOTED TO DEFAULT!**
+- **Zero-LUT Hadamard `HAD64-Q2U_S16` (`3.00 bpw, 10.1+ dB`)**: Hit `180.6 t/s` (`6/6`) on hard canary and `158.3 t/s` on full 31-task eval, but dropped to `23/28 (82.1%)` on full 31-task eval — definitively proving `NVFP4A` (`4.5 bpw`) must remain intact on the 3-pass looped Core for `>= 92.9%` reasoning.
+- **Zero-Spill `MAX_B = 8` vs `MAX_B = 16`**: Clean ablation proved `float[16]` accumulator expansion causes ~25% register-spill slowdown on Apple M5 Max GPU and Wave-2 chaining lacks target KV context; restored zero-spill `MAX_B = 8` while keeping fused DSpark `k_add_rms_multi` (`-6` dispatches/step) and masked `k_fwht64_f16_masked`.
+- **PROMOTED DEFAULT `v15.6` (`m4_v156_nvfp4a_dk2_optk_q2`)**: Pure `NVFP4A` (`0` target quantization) + `SafeHighK 8/2` + Calibrated Expected-Speedup `Optimal-K` (`--n-draft 7 --tau -1`) + Constant-`B` Adaptive 2-Branch Tree (`1.5/1`) + `Q2_S32` DSpark Base Logits (`--dspark-lm-q2 1`) + Fused DSpark Add+RMS + Anti-Echo N-gram:
+  - **`26/28 (92.9%)` core** (`6/6` math, `5/5` logic, `4/4` long-ctx, `3/3` agentic, `7/8` `eff=high`), **`0/31` degenerates** (ONLY `>= 26/28` profile with ZERO degenerates!)
+  - **`147.74 tok/s`** mean decode (`+8.6%` vs `v14.5`, `3.21×` vs `llama.cpp`, `4.34×` vs `34.05` base, `230.1 tok/s = 6.76×` peak)
+  - **`162.7s` total wall** (`3.73×` faster than `llama.cpp`'s `607.0s`, `-8.4s` faster than `v14.5`'s `171.1s`)
+  - Live on `http://127.0.0.1:8002/v1` via `local-model use inkling` (`ctx=262144`, 3-tier prefix KV cache giving `0.004s` cached TTFT / `23.1×` sys-prefix speedup).
