@@ -2,11 +2,11 @@
 
 A custom, zero-dependency C++20 / Objective-C++ / Apple Metal 4 inference engine built from scratch to push **Thinking Machines Lab's Inkling-2-Mini** (26.1B physical / 48 logical looped MoE layers + DSpark semi-autoregressive drafter) to the hardware memory-bandwidth roofline of **Apple Silicon (M5 Max)**.
 
-Through **122 structured Autoresearch experiments** and **19 full 31-task multi-reasoning evaluations (589 runs)**, `InklingMetal4 v15.6` achieves:
+Through **122 structured Autoresearch experiments** and **21 full 31-task multi-reasoning evaluations (651 runs)** — including direct apples-to-apples benchmarks against both `llama.cpp` and `internet-projects/inkling2-mlx` (`v0.2.8`) on the exact same M5 Max — `InklingMetal4 v15.6` achieves:
 
-- **147.7 tok/s mean decode** (**230.1 tok/s peak** on structured code/JSON) — **4.34×** faster than baseline `llama.cpp` (`34.05 tok/s`) and **3.21×** faster than `llama.cpp` + DSpark (`46.01 tok/s`)
-- **3.73× faster end-to-end 31-task wall time** (`162.7s` vs. `607.0s` for `llama.cpp` DSpark)
-- **92.9% core accuracy (26/28) with 0/31 degenerate outputs** — beating `llama.cpp` (`24/28 = 85.7%`, `2` degenerates), hitting **6/6 Math**, **5/5 Logic**, **4/4 Long-Context**, **3/3 Agentic Tool Calling**, and **7/8 `high`-effort reasoning** (and `v14.5` option reaches **27/28 = 96.4%** at `136.0 tok/s` / `171.1s`)
+- **147.7 tok/s mean decode** (**230.1 tok/s peak** on structured code/JSON) — **4.34×** faster than baseline `llama.cpp` (`34.05 tok/s`), **3.21×** faster than `llama.cpp` + DSpark (`46.01 tok/s`), and **2.30×** faster than `inkling2-mlx` 4-bit (`64.18 tok/s` plain / `63.56 tok/s` + DSpark)
+- **3.73× faster end-to-end 31-task wall time** than `llama.cpp` (`162.7s` vs. `607.0s`) and **2.44× faster** than `inkling2-mlx` (`396.5s`)
+- **92.9% core accuracy (26/28) with 0/31 degenerate outputs** — beating both `llama.cpp` (`24/28 = 85.7%`, `2` degens) and `inkling2-mlx` 4-bit (`25/28 = 89.3%`, `1` degen), hitting **6/6 Math**, **5/5 Logic**, **4/4 Long-Context**, **3/3 Agentic Tool Calling**, and **7/8 `high`-effort reasoning** (and `v14.5` option reaches **27/28 = 96.4%** at `136.0 tok/s` / `171.1s`)
 - **529.7 GB/s achieved MoE bandwidth** — **99.1%** of Apple M5 Max's measured `534.6 GB/s` DRAM peak via 128B-aligned interleaved split `NVFP4A` and 100%-lane tail-packing
 - **262,144-token context + 3-tier exact prefix KV cache** (`0.004s` cached TTFT on `local-model bench`, **117×** on 1.6K turns, **713×** on 49.5K long-context turns)
 - **Drop-in OpenAI-compatible server** supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, `reasoning_effort` (`none`/`low`/`high`), and tool calling
@@ -25,6 +25,8 @@ Evaluated apples-to-apples on the 31-task multi-reasoning benchmark ([`bench/tho
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `llama.cpp` Base (`UD-Q8_K_XL`, no DSpark) | — | — | — | 34.05 tok/s | — | — | — |
 | `llama.cpp` + DSpark `n=3` (`UD-Q8_K_XL`) | 24/28 (85.7%) | 5/8 | 2 | 46.01 tok/s | 58.8 | 607.0s | 1.00× |
+| `MLX` Plain 4-bit (`inkling2-mlx v0.2.8`) | 25/28 (89.3%) | 5/8 | 1 | 64.18 tok/s | 65.0 | 399.1s | 1.52× |
+| `MLX` 4-bit + DSpark (`block 4`, auto-off) | 25/28 (89.3%) | 5/8 | 1 | 63.56 tok/s | 84.7 | 396.5s | 1.53× |
 | `InklingMetal4 v10.1` (`Q4A` + Top-8 + DSpark3) | 26/28 (92.9%) | 6/8 | 2 | 125.36 tok/s | 195.2 | 207.1s | 2.93× |
 | `InklingMetal4 v14.5` (`NVFP4A` + `SafeHighK 8/3` + Tree) | **27/28 (96.4%)** | **7/8** | 1 | 135.98 tok/s | 242.8 | 171.1s | 3.55× |
 | **`InklingMetal4 v15.6` (`NVFP4A` + `8/2` + `Optimal-K` + `DS-Q2`)** | **26/28 (92.9%)** | **7/8** | **0** | **147.74 tok/s** | **230.1** | **162.7s** | **3.73×** |
