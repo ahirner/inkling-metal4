@@ -1,0 +1,1536 @@
+{
+  "label": "m4_v156_low",
+  "effort": "low",
+  "benchmarks": {
+    "gsm8k": {
+      "benchmark": "GSM8K",
+      "n": 50,
+      "passed": 49,
+      "pct": 98.0,
+      "mean_tps": 143.18,
+      "wall_s": 107.24,
+      "rows": [
+        {
+          "idx": 0,
+          "passed": true,
+          "gold": 18.0,
+          "pred": 18.0,
+          "tokens": 133,
+          "tps": 151.08,
+          "s": 1.49,
+          "finish": "stop"
+        },
+        {
+          "idx": 1,
+          "passed": true,
+          "gold": 3.0,
+          "pred": 3.0,
+          "tokens": 121,
+          "tps": 146.62,
+          "s": 1.051,
+          "finish": "stop"
+        },
+        {
+          "idx": 2,
+          "passed": true,
+          "gold": 70000.0,
+          "pred": 70000.0,
+          "tokens": 400,
+          "tps": 134.17,
+          "s": 3.344,
+          "finish": "stop"
+        },
+        {
+          "idx": 3,
+          "passed": true,
+          "gold": 540.0,
+          "pred": 540.0,
+          "tokens": 133,
+          "tps": 138.2,
+          "s": 1.254,
+          "finish": "stop"
+        },
+        {
+          "idx": 4,
+          "passed": true,
+          "gold": 20.0,
+          "pred": 20.0,
+          "tokens": 260,
+          "tps": 170.48,
+          "s": 2.108,
+          "finish": "stop"
+        },
+        {
+          "idx": 5,
+          "passed": true,
+          "gold": 64.0,
+          "pred": 64.0,
+          "tokens": 323,
+          "tps": 143.67,
+          "s": 2.599,
+          "finish": "stop"
+        },
+        {
+          "idx": 6,
+          "passed": true,
+          "gold": 260.0,
+          "pred": 260.0,
+          "tokens": 121,
+          "tps": 165.16,
+          "s": 1.043,
+          "finish": "stop"
+        },
+        {
+          "idx": 7,
+          "passed": true,
+          "gold": 160.0,
+          "pred": 160.0,
+          "tokens": 402,
+          "tps": 132.97,
+          "s": 3.424,
+          "finish": "stop"
+        },
+        {
+          "idx": 8,
+          "passed": true,
+          "gold": 45.0,
+          "pred": 45.0,
+          "tokens": 422,
+          "tps": 144.82,
+          "s": 3.458,
+          "finish": "stop"
+        },
+        {
+          "idx": 9,
+          "passed": true,
+          "gold": 460.0,
+          "pred": 460.0,
+          "tokens": 200,
+          "tps": 146.88,
+          "s": 1.744,
+          "finish": "stop"
+        },
+        {
+          "idx": 10,
+          "passed": true,
+          "gold": 366.0,
+          "pred": 366.0,
+          "tokens": 183,
+          "tps": 161.32,
+          "s": 1.499,
+          "finish": "stop"
+        },
+        {
+          "idx": 11,
+          "passed": true,
+          "gold": 694.0,
+          "pred": 694.0,
+          "tokens": 318,
+          "tps": 138.53,
+          "s": 2.709,
+          "finish": "stop"
+        },
+        {
+          "idx": 12,
+          "passed": false,
+          "gold": 13.0,
+          "pred": 12.0,
+          "tokens": 436,
+          "tps": 125.42,
+          "s": 3.883,
+          "finish": "stop"
+        },
+        {
+          "idx": 13,
+          "passed": true,
+          "gold": 18.0,
+          "pred": 18.0,
+          "tokens": 314,
+          "tps": 133.11,
+          "s": 2.735,
+          "finish": "stop"
+        },
+        {
+          "idx": 14,
+          "passed": true,
+          "gold": 60.0,
+          "pred": 60.0,
+          "tokens": 238,
+          "tps": 142.48,
+          "s": 2.009,
+          "finish": "stop"
+        },
+        {
+          "idx": 15,
+          "passed": true,
+          "gold": 125.0,
+          "pred": 125.0,
+          "tokens": 343,
+          "tps": 147.42,
+          "s": 2.857,
+          "finish": "stop"
+        },
+        {
+          "idx": 16,
+          "passed": true,
+          "gold": 230.0,
+          "pred": 230.0,
+          "tokens": 564,
+          "tps": 153.57,
+          "s": 4.01,
+          "finish": "stop"
+        },
+        {
+          "idx": 17,
+          "passed": true,
+          "gold": 57500.0,
+          "pred": 57500.0,
+          "tokens": 155,
+          "tps": 127.57,
+          "s": 1.552,
+          "finish": "stop"
+        },
+        {
+          "idx": 18,
+          "passed": true,
+          "gold": 7.0,
+          "pred": 7.0,
+          "tokens": 147,
+          "tps": 145.74,
+          "s": 1.26,
+          "finish": "stop"
+        },
+        {
+          "idx": 19,
+          "passed": true,
+          "gold": 6.0,
+          "pred": 6.0,
+          "tokens": 212,
+          "tps": 131.63,
+          "s": 1.985,
+          "finish": "stop"
+        },
+        {
+          "idx": 20,
+          "passed": true,
+          "gold": 15.0,
+          "pred": 15.0,
+          "tokens": 310,
+          "tps": 138.07,
+          "s": 2.625,
+          "finish": "stop"
+        },
+        {
+          "idx": 21,
+          "passed": true,
+          "gold": 14.0,
+          "pred": 14.0,
+          "tokens": 271,
+          "tps": 140.25,
+          "s": 2.269,
+          "finish": "stop"
+        },
+        {
+          "idx": 22,
+          "passed": true,
+          "gold": 7.0,
+          "pred": 7.0,
+          "tokens": 153,
+          "tps": 140.58,
+          "s": 1.459,
+          "finish": "stop"
+        },
+        {
+          "idx": 23,
+          "passed": true,
+          "gold": 8.0,
+          "pred": 8.0,
+          "tokens": 121,
+          "tps": 132.02,
+          "s": 1.209,
+          "finish": "stop"
+        },
+        {
+          "idx": 24,
+          "passed": true,
+          "gold": 26.0,
+          "pred": 26.0,
+          "tokens": 175,
+          "tps": 151.12,
+          "s": 1.441,
+          "finish": "stop"
+        },
+        {
+          "idx": 25,
+          "passed": true,
+          "gold": 2.0,
+          "pred": 2.0,
+          "tokens": 186,
+          "tps": 159.89,
+          "s": 1.547,
+          "finish": "stop"
+        },
+        {
+          "idx": 26,
+          "passed": true,
+          "gold": 243.0,
+          "pred": 243.0,
+          "tokens": 198,
+          "tps": 157.54,
+          "s": 1.656,
+          "finish": "stop"
+        },
+        {
+          "idx": 27,
+          "passed": true,
+          "gold": 16.0,
+          "pred": 16.0,
+          "tokens": 146,
+          "tps": 168.56,
+          "s": 1.223,
+          "finish": "stop"
+        },
+        {
+          "idx": 28,
+          "passed": true,
+          "gold": 25.0,
+          "pred": 25.0,
+          "tokens": 132,
+          "tps": 160.06,
+          "s": 1.157,
+          "finish": "stop"
+        },
+        {
+          "idx": 29,
+          "passed": true,
+          "gold": 104.0,
+          "pred": 104.0,
+          "tokens": 242,
+          "tps": 149.52,
+          "s": 2.034,
+          "finish": "stop"
+        },
+        {
+          "idx": 30,
+          "passed": true,
+          "gold": 109.0,
+          "pred": 109.0,
+          "tokens": 212,
+          "tps": 154.17,
+          "s": 1.654,
+          "finish": "stop"
+        },
+        {
+          "idx": 31,
+          "passed": true,
+          "gold": 80.0,
+          "pred": 80.0,
+          "tokens": 255,
+          "tps": 144.0,
+          "s": 2.143,
+          "finish": "stop"
+        },
+        {
+          "idx": 32,
+          "passed": true,
+          "gold": 35.0,
+          "pred": 35.0,
+          "tokens": 111,
+          "tps": 148.46,
+          "s": 1.046,
+          "finish": "stop"
+        },
+        {
+          "idx": 33,
+          "passed": true,
+          "gold": 70.0,
+          "pred": 70.0,
+          "tokens": 119,
+          "tps": 126.74,
+          "s": 1.185,
+          "finish": "stop"
+        },
+        {
+          "idx": 34,
+          "passed": true,
+          "gold": 23.0,
+          "pred": 23.0,
+          "tokens": 145,
+          "tps": 152.69,
+          "s": 1.31,
+          "finish": "stop"
+        },
+        {
+          "idx": 35,
+          "passed": true,
+          "gold": 9.0,
+          "pred": 9.0,
+          "tokens": 112,
+          "tps": 147.32,
+          "s": 1.087,
+          "finish": "stop"
+        },
+        {
+          "idx": 36,
+          "passed": true,
+          "gold": 75.0,
+          "pred": 75.0,
+          "tokens": 155,
+          "tps": 138.27,
+          "s": 1.433,
+          "finish": "stop"
+        },
+        {
+          "idx": 37,
+          "passed": true,
+          "gold": 2.0,
+          "pred": 2.0,
+          "tokens": 335,
+          "tps": 147.93,
+          "s": 2.645,
+          "finish": "stop"
+        },
+        {
+          "idx": 38,
+          "passed": true,
+          "gold": 10.0,
+          "pred": 10.0,
+          "tokens": 386,
+          "tps": 131.75,
+          "s": 3.235,
+          "finish": "stop"
+        },
+        {
+          "idx": 39,
+          "passed": true,
+          "gold": 18.0,
+          "pred": 18.0,
+          "tokens": 602,
+          "tps": 126.37,
+          "s": 5.205,
+          "finish": "stop"
+        },
+        {
+          "idx": 40,
+          "passed": true,
+          "gold": 8.0,
+          "pred": 8.0,
+          "tokens": 346,
+          "tps": 133.62,
+          "s": 2.957,
+          "finish": "stop"
+        },
+        {
+          "idx": 41,
+          "passed": true,
+          "gold": 200.0,
+          "pred": 200.0,
+          "tokens": 665,
+          "tps": 134.47,
+          "s": 5.588,
+          "finish": "stop"
+        },
+        {
+          "idx": 42,
+          "passed": true,
+          "gold": 26.0,
+          "pred": 26.0,
+          "tokens": 101,
+          "tps": 138.83,
+          "s": 1.198,
+          "finish": "stop"
+        },
+        {
+          "idx": 43,
+          "passed": true,
+          "gold": 48.0,
+          "pred": 48.0,
+          "tokens": 197,
+          "tps": 130.68,
+          "s": 1.879,
+          "finish": "stop"
+        },
+        {
+          "idx": 44,
+          "passed": true,
+          "gold": 20.0,
+          "pred": 20.0,
+          "tokens": 305,
+          "tps": 148.16,
+          "s": 2.525,
+          "finish": "stop"
+        },
+        {
+          "idx": 45,
+          "passed": true,
+          "gold": 104.0,
+          "pred": 104.0,
+          "tokens": 370,
+          "tps": 141.2,
+          "s": 3.146,
+          "finish": "stop"
+        },
+        {
+          "idx": 46,
+          "passed": true,
+          "gold": 163.0,
+          "pred": 163.0,
+          "tokens": 190,
+          "tps": 130.55,
+          "s": 1.973,
+          "finish": "stop"
+        },
+        {
+          "idx": 47,
+          "passed": true,
+          "gold": 800.0,
+          "pred": 800.0,
+          "tokens": 246,
+          "tps": 150.06,
+          "s": 1.966,
+          "finish": "stop"
+        },
+        {
+          "idx": 48,
+          "passed": true,
+          "gold": 8.0,
+          "pred": 8.0,
+          "tokens": 99,
+          "tps": 125.44,
+          "s": 1.078,
+          "finish": "stop"
+        },
+        {
+          "idx": 49,
+          "passed": true,
+          "gold": 30.0,
+          "pred": 30.0,
+          "tokens": 133,
+          "tps": 129.68,
+          "s": 1.344,
+          "finish": "stop"
+        }
+      ]
+    },
+    "humaneval": {
+      "benchmark": "HumanEval",
+      "n": 50,
+      "passed": 48,
+      "pct": 96.0,
+      "mean_tps": 154.71,
+      "wall_s": 204.99,
+      "rows": [
+        {
+          "task_id": "HumanEval/0",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 541,
+          "tps": 160.23,
+          "s": 4.309,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/1",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 527,
+          "tps": 155.24,
+          "s": 4.05,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/2",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 371,
+          "tps": 166.83,
+          "s": 2.724,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/3",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 246,
+          "tps": 155.46,
+          "s": 2.292,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/4",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 352,
+          "tps": 161.09,
+          "s": 2.879,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/5",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 309,
+          "tps": 195.41,
+          "s": 2.182,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/6",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 319,
+          "tps": 161.54,
+          "s": 2.695,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/7",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 219,
+          "tps": 185.07,
+          "s": 1.843,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/8",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 276,
+          "tps": 234.23,
+          "s": 1.88,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/9",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 339,
+          "tps": 184.79,
+          "s": 2.462,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/10",
+          "passed": false,
+          "detail": "           ^^^^^^^^^^^^^^^^^^^ | AssertionError",
+          "tokens": 2048,
+          "tps": 118.43,
+          "s": 18.157,
+          "finish": "length"
+        },
+        {
+          "task_id": "HumanEval/11",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 196,
+          "tps": 152.42,
+          "s": 1.816,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/12",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 334,
+          "tps": 161.71,
+          "s": 2.755,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/13",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 297,
+          "tps": 145.22,
+          "s": 2.555,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/14",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 235,
+          "tps": 185.59,
+          "s": 1.747,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/15",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 213,
+          "tps": 188.86,
+          "s": 1.632,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/16",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 195,
+          "tps": 162.99,
+          "s": 1.699,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/17",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 904,
+          "tps": 136.97,
+          "s": 7.55,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/18",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 275,
+          "tps": 142.76,
+          "s": 2.554,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/19",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 494,
+          "tps": 150.68,
+          "s": 3.985,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/20",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 618,
+          "tps": 131.95,
+          "s": 5.596,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/21",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 649,
+          "tps": 152.49,
+          "s": 4.99,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/22",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 594,
+          "tps": 129.45,
+          "s": 5.197,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/23",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 245,
+          "tps": 133.44,
+          "s": 2.223,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/24",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 344,
+          "tps": 132.41,
+          "s": 3.011,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/25",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 436,
+          "tps": 158.09,
+          "s": 3.506,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/26",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 361,
+          "tps": 168.35,
+          "s": 2.718,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/27",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 179,
+          "tps": 131.71,
+          "s": 1.779,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/28",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 148,
+          "tps": 199.12,
+          "s": 1.237,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/29",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 211,
+          "tps": 178.09,
+          "s": 1.832,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/30",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 187,
+          "tps": 197.15,
+          "s": 1.654,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/31",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 1431,
+          "tps": 138.22,
+          "s": 11.014,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/32",
+          "passed": false,
+          "detail": "    ^ | SyntaxError: unterminated triple-quoted string literal (detected at line 59)",
+          "tokens": 2048,
+          "tps": 125.93,
+          "s": 17.64,
+          "finish": "length"
+        },
+        {
+          "task_id": "HumanEval/33",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 490,
+          "tps": 159.54,
+          "s": 3.919,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/34",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 198,
+          "tps": 141.82,
+          "s": 1.905,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/35",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 150,
+          "tps": 180.2,
+          "s": 1.412,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/36",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 727,
+          "tps": 139.05,
+          "s": 5.773,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/37",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 440,
+          "tps": 153.19,
+          "s": 3.604,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/38",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 855,
+          "tps": 139.2,
+          "s": 7.108,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/39",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 842,
+          "tps": 145.05,
+          "s": 6.384,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/40",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 732,
+          "tps": 122.33,
+          "s": 6.994,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/41",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 283,
+          "tps": 112.66,
+          "s": 3.372,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/42",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 242,
+          "tps": 166.96,
+          "s": 2.127,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/43",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 376,
+          "tps": 117.03,
+          "s": 4.194,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/44",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 352,
+          "tps": 143.22,
+          "s": 3.069,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/45",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 96,
+          "tps": 184.73,
+          "s": 0.917,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/46",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 695,
+          "tps": 140.17,
+          "s": 5.916,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/47",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 1054,
+          "tps": 129.16,
+          "s": 8.698,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/48",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 201,
+          "tps": 159.25,
+          "s": 1.841,
+          "finish": "stop"
+        },
+        {
+          "task_id": "HumanEval/49",
+          "passed": true,
+          "detail": "ok",
+          "tokens": 259,
+          "tps": 119.92,
+          "s": 2.801,
+          "finish": "stop"
+        }
+      ]
+    },
+    "mmlu_pro": {
+      "benchmark": "MMLU-Pro",
+      "n": 50,
+      "passed": 34,
+      "pct": 68.0,
+      "mean_tps": 116.99,
+      "wall_s": 368.13,
+      "rows": [
+        {
+          "idx": 0,
+          "category": "business",
+          "passed": true,
+          "gold": "I",
+          "pred": "I",
+          "tokens": 312,
+          "tps": 140.87,
+          "s": 3.294,
+          "finish": "stop"
+        },
+        {
+          "idx": 240,
+          "category": "business",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 135,
+          "tps": 137.16,
+          "s": 1.465,
+          "finish": "stop"
+        },
+        {
+          "idx": 481,
+          "category": "business",
+          "passed": false,
+          "gold": "G",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 141.82,
+          "s": 15.678,
+          "finish": "length"
+        },
+        {
+          "idx": 721,
+          "category": "business",
+          "passed": true,
+          "gold": "E",
+          "pred": "E",
+          "tokens": 101,
+          "tps": 110.76,
+          "s": 1.454,
+          "finish": "stop"
+        },
+        {
+          "idx": 962,
+          "category": "law",
+          "passed": true,
+          "gold": "E",
+          "pred": "E",
+          "tokens": 669,
+          "tps": 98.75,
+          "s": 8.509,
+          "finish": "stop"
+        },
+        {
+          "idx": 1203,
+          "category": "law",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 263,
+          "tps": 120.54,
+          "s": 3.156,
+          "finish": "stop"
+        },
+        {
+          "idx": 1443,
+          "category": "law",
+          "passed": true,
+          "gold": "A",
+          "pred": "A",
+          "tokens": 390,
+          "tps": 117.35,
+          "s": 5.642,
+          "finish": "stop"
+        },
+        {
+          "idx": 1684,
+          "category": "law",
+          "passed": false,
+          "gold": "H",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 115.95,
+          "s": 19.124,
+          "finish": "length"
+        },
+        {
+          "idx": 1925,
+          "category": "psychology",
+          "passed": true,
+          "gold": "I",
+          "pred": "I",
+          "tokens": 381,
+          "tps": 106.98,
+          "s": 4.107,
+          "finish": "stop"
+        },
+        {
+          "idx": 2165,
+          "category": "psychology",
+          "passed": true,
+          "gold": "G",
+          "pred": "G",
+          "tokens": 733,
+          "tps": 125.18,
+          "s": 6.426,
+          "finish": "stop"
+        },
+        {
+          "idx": 2406,
+          "category": "psychology",
+          "passed": false,
+          "gold": "C",
+          "pred": "B",
+          "tokens": 303,
+          "tps": 111.33,
+          "s": 3.375,
+          "finish": "stop"
+        },
+        {
+          "idx": 2647,
+          "category": "psychology",
+          "passed": false,
+          "gold": "D",
+          "pred": "C",
+          "tokens": 621,
+          "tps": 99.97,
+          "s": 7.039,
+          "finish": "stop"
+        },
+        {
+          "idx": 2887,
+          "category": "biology",
+          "passed": true,
+          "gold": "C",
+          "pred": "C",
+          "tokens": 172,
+          "tps": 106.85,
+          "s": 2.761,
+          "finish": "stop"
+        },
+        {
+          "idx": 3128,
+          "category": "biology",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 175,
+          "tps": 110.51,
+          "s": 3.148,
+          "finish": "stop"
+        },
+        {
+          "idx": 3368,
+          "category": "biology",
+          "passed": true,
+          "gold": "I",
+          "pred": "I",
+          "tokens": 187,
+          "tps": 107.3,
+          "s": 2.369,
+          "finish": "stop"
+        },
+        {
+          "idx": 3609,
+          "category": "chemistry",
+          "passed": true,
+          "gold": "J",
+          "pred": "J",
+          "tokens": 516,
+          "tps": 127.18,
+          "s": 4.661,
+          "finish": "stop"
+        },
+        {
+          "idx": 3850,
+          "category": "chemistry",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 190,
+          "tps": 133.14,
+          "s": 2.231,
+          "finish": "stop"
+        },
+        {
+          "idx": 4090,
+          "category": "chemistry",
+          "passed": false,
+          "gold": "A",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 114.11,
+          "s": 18.839,
+          "finish": "length"
+        },
+        {
+          "idx": 4331,
+          "category": "chemistry",
+          "passed": true,
+          "gold": "B",
+          "pred": "B",
+          "tokens": 513,
+          "tps": 124.04,
+          "s": 4.902,
+          "finish": "stop"
+        },
+        {
+          "idx": 4572,
+          "category": "history",
+          "passed": true,
+          "gold": "H",
+          "pred": "H",
+          "tokens": 159,
+          "tps": 107.48,
+          "s": 2.383,
+          "finish": "stop"
+        },
+        {
+          "idx": 4812,
+          "category": "history",
+          "passed": false,
+          "gold": "F",
+          "pred": "J",
+          "tokens": 781,
+          "tps": 109.84,
+          "s": 8.584,
+          "finish": "stop"
+        },
+        {
+          "idx": 5053,
+          "category": "other",
+          "passed": false,
+          "gold": "G",
+          "pred": "C",
+          "tokens": 683,
+          "tps": 125.72,
+          "s": 6.052,
+          "finish": "stop"
+        },
+        {
+          "idx": 5294,
+          "category": "other",
+          "passed": true,
+          "gold": "F",
+          "pred": "F",
+          "tokens": 922,
+          "tps": 99.66,
+          "s": 9.78,
+          "finish": "stop"
+        },
+        {
+          "idx": 5534,
+          "category": "other",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 185,
+          "tps": 111.9,
+          "s": 2.303,
+          "finish": "stop"
+        },
+        {
+          "idx": 5775,
+          "category": "other",
+          "passed": true,
+          "gold": "E",
+          "pred": "E",
+          "tokens": 167,
+          "tps": 109.76,
+          "s": 2.11,
+          "finish": "stop"
+        },
+        {
+          "idx": 6016,
+          "category": "health",
+          "passed": true,
+          "gold": "E",
+          "pred": "E",
+          "tokens": 137,
+          "tps": 111.82,
+          "s": 2.253,
+          "finish": "stop"
+        },
+        {
+          "idx": 6256,
+          "category": "health",
+          "passed": true,
+          "gold": "H",
+          "pred": "H",
+          "tokens": 435,
+          "tps": 108.36,
+          "s": 5.168,
+          "finish": "stop"
+        },
+        {
+          "idx": 6497,
+          "category": "health",
+          "passed": true,
+          "gold": "J",
+          "pred": "J",
+          "tokens": 130,
+          "tps": 119.82,
+          "s": 1.857,
+          "finish": "stop"
+        },
+        {
+          "idx": 6737,
+          "category": "economics",
+          "passed": false,
+          "gold": "G",
+          "pred": "A",
+          "tokens": 223,
+          "tps": 107.21,
+          "s": 3.061,
+          "finish": "stop"
+        },
+        {
+          "idx": 6978,
+          "category": "economics",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 315,
+          "tps": 92.65,
+          "s": 4.33,
+          "finish": "stop"
+        },
+        {
+          "idx": 7219,
+          "category": "economics",
+          "passed": true,
+          "gold": "I",
+          "pred": "I",
+          "tokens": 264,
+          "tps": 117.28,
+          "s": 3.568,
+          "finish": "stop"
+        },
+        {
+          "idx": 7459,
+          "category": "economics",
+          "passed": false,
+          "gold": "E",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 101.23,
+          "s": 20.92,
+          "finish": "length"
+        },
+        {
+          "idx": 7700,
+          "category": "math",
+          "passed": false,
+          "gold": "B",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 116.75,
+          "s": 18.289,
+          "finish": "length"
+        },
+        {
+          "idx": 7941,
+          "category": "math",
+          "passed": true,
+          "gold": "C",
+          "pred": "C",
+          "tokens": 136,
+          "tps": 146.12,
+          "s": 1.482,
+          "finish": "stop"
+        },
+        {
+          "idx": 8181,
+          "category": "math",
+          "passed": true,
+          "gold": "A",
+          "pred": "A",
+          "tokens": 253,
+          "tps": 130.17,
+          "s": 2.831,
+          "finish": "stop"
+        },
+        {
+          "idx": 8422,
+          "category": "math",
+          "passed": true,
+          "gold": "I",
+          "pred": "I",
+          "tokens": 1864,
+          "tps": 128.6,
+          "s": 15.636,
+          "finish": "stop"
+        },
+        {
+          "idx": 8663,
+          "category": "math",
+          "passed": true,
+          "gold": "J",
+          "pred": "J",
+          "tokens": 897,
+          "tps": 116.56,
+          "s": 8.69,
+          "finish": "stop"
+        },
+        {
+          "idx": 8903,
+          "category": "physics",
+          "passed": true,
+          "gold": "C",
+          "pred": "C",
+          "tokens": 323,
+          "tps": 123.66,
+          "s": 3.38,
+          "finish": "stop"
+        },
+        {
+          "idx": 9144,
+          "category": "physics",
+          "passed": true,
+          "gold": "A",
+          "pred": "A",
+          "tokens": 420,
+          "tps": 116.79,
+          "s": 4.195,
+          "finish": "stop"
+        },
+        {
+          "idx": 9384,
+          "category": "physics",
+          "passed": false,
+          "gold": "A",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 124.08,
+          "s": 17.452,
+          "finish": "length"
+        },
+        {
+          "idx": 9625,
+          "category": "physics",
+          "passed": true,
+          "gold": "A",
+          "pred": "A",
+          "tokens": 207,
+          "tps": 99.2,
+          "s": 3.234,
+          "finish": "stop"
+        },
+        {
+          "idx": 9866,
+          "category": "physics",
+          "passed": false,
+          "gold": "C",
+          "pred": "H",
+          "tokens": 560,
+          "tps": 114.76,
+          "s": 5.421,
+          "finish": "stop"
+        },
+        {
+          "idx": 10106,
+          "category": "physics",
+          "passed": true,
+          "gold": "E",
+          "pred": "E",
+          "tokens": 335,
+          "tps": 129.4,
+          "s": 3.648,
+          "finish": "stop"
+        },
+        {
+          "idx": 10347,
+          "category": "computer science",
+          "passed": true,
+          "gold": "J",
+          "pred": "J",
+          "tokens": 211,
+          "tps": 140.73,
+          "s": 2.356,
+          "finish": "stop"
+        },
+        {
+          "idx": 10588,
+          "category": "philosophy",
+          "passed": true,
+          "gold": "A",
+          "pred": "A",
+          "tokens": 724,
+          "tps": 107.77,
+          "s": 7.099,
+          "finish": "stop"
+        },
+        {
+          "idx": 10828,
+          "category": "philosophy",
+          "passed": true,
+          "gold": "D",
+          "pred": "D",
+          "tokens": 841,
+          "tps": 107.64,
+          "s": 8.66,
+          "finish": "stop"
+        },
+        {
+          "idx": 11069,
+          "category": "engineering",
+          "passed": false,
+          "gold": "G",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 110.72,
+          "s": 19.604,
+          "finish": "length"
+        },
+        {
+          "idx": 11310,
+          "category": "engineering",
+          "passed": false,
+          "gold": "H",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 118.33,
+          "s": 18.985,
+          "finish": "length"
+        },
+        {
+          "idx": 11550,
+          "category": "engineering",
+          "passed": false,
+          "gold": "J",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 131.07,
+          "s": 17.183,
+          "finish": "length"
+        },
+        {
+          "idx": 11791,
+          "category": "engineering",
+          "passed": false,
+          "gold": "F",
+          "pred": null,
+          "tokens": 2048,
+          "tps": 114.44,
+          "s": 19.426,
+          "finish": "length"
+        }
+      ]
+    }
+  }
+}

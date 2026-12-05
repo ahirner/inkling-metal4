@@ -223,7 +223,20 @@ To present an honest, apples-to-apples picture, we separate **direct measurement
 **Why did `MLX + DSpark` (`63.6 tok/s`, `396.5s` wall) tie `MLX Plain` (`64.2 tok/s`, `399.1s` wall) while `InklingMetal4 v15.6` hit `147.7 tok/s` (`162.7s` wall — 2.44× faster)?**
 Our direct apples-to-apples run confirms what the `inkling2-mlx` authors themselves noted in their release notes: once plain MLX decode is fast, verifying a 4-token speculative block through all 48 looped MoE layers with full Top-8 routing costs too much DRAM bandwidth on unified memory, so MLX's `auto-off` turns drafting *off* during free-form reasoning and only benefits on repetitive code/tool syntax (`70–85 tok/s`). `InklingMetal4 v15.6` breaks through that barrier on *both* sides simultaneously: (1) `128B NVFP4A` + `100% SIMD Tail-Packing` saturates 99.1% of M5 Max DRAM peak while `SafeHighK 8/2` trims speculative MoE traffic ~25% without poisoning Slot 0's KV cache, and (2) the 28.8 MB SLC-resident Folded Markov drafter + `Optimal-K` makes speculation pay off across every reasoning tier.
 
-**Bottom line on fairness:** If you need **vision (`mmproj`)**, **1M native context**, multi-model support, or **fastest cold prefill (`~2,220 tok/s` measured on fresh 1.1K prompts)**, **`inkling2-mlx` / `mlx-vlm`** and **`llama.cpp`** are fantastic choices. If you want the **fastest steady-state reasoning & coding decode throughput on Inkling-2-Mini on Apple Silicon** with higher verified accuracy (`92.9%` vs. `89.3%` MLX / `85.7%` `llama.cpp`), `0/31` degenerates, and `713×` multi-turn KV reuse, `InklingMetal4 v15.6` delivers **2.44× faster end-to-end wall time than MLX** and **3.73× faster than `llama.cpp`**.
+**Bottom line on fairness:** If you need **vision (`mmproj`)**, **1M native context**, multi-model support, or **fastest cold prefill (`~2,220 tok/s` measured on fresh 1.1K prompts vs. `~247 tok/s` for our current 8-token-chunk prefill loop)**, **`inkling2-mlx` / `mlx-vlm`** and **`llama.cpp`** are fantastic choices. If you want the **fastest steady-state reasoning & coding decode throughput on Inkling-2-Mini on Apple Silicon** with higher verified accuracy (`92.9%` vs. `89.3%` MLX / `85.7%` `llama.cpp`), `0/31` degenerates, and `713×` multi-turn KV reuse, `InklingMetal4 v15.6` delivers **2.44× faster end-to-end wall time than MLX** and **3.73× faster than `llama.cpp`**.
+
+### Industry-Standard Benchmark Verification (`GSM8K`, `HumanEval`, `MMLU-Pro`)
+
+As an independent sanity check against overfitting to our internal 31-task suite, we evaluated both `InklingMetal4 v15.6` and `llama.cpp` + DSpark (`UD-Q8_K_XL`) on three public industry-standard benchmarks (`effort=low`, `max_tokens=2048`, identical prompts and graders via [`bench/standard_evals.py`](../bench/standard_evals.py)):
+
+| Public Benchmark (50 tasks each, `effort=low`) | `llama.cpp` + DSpark (`UD-Q8_K_XL`) | **`InklingMetal4 v15.6` (Default)** | Quality Delta | Decode Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **GSM8K** (`openai/gsm8k` test) | 49/50 (98.0%) · 44.6 t/s · 273.6s | **49/50 (98.0%) · 143.2 t/s · 107.2s** | **0.0% (tie)** | **3.21×** |
+| **HumanEval** (`openai_humaneval`, `pass@1`) | 49/50 (98.0%) · 47.5 t/s · 489.9s | **48/50 (96.0%) · 154.7 t/s · 205.0s** | **-1 task** | **3.26×** |
+| **MMLU-Pro** (`TIGER-Lab/MMLU-Pro`, 10-choice) | 34/50 (68.0%) · 38.3 t/s · 942.4s | **34/50 (68.0%) · 117.0 t/s · 368.1s** | **0.0% (tie)** | **3.05×** |
+| **Combined (150 public tasks)** | **132/150 (88.0%) · 1,705.9s** | **131/150 (87.3%) · 680.3s** | **-0.7%** | **3.18× mean / 2.51× wall** |
+
+Across 150 public math, code, and 10-choice reasoning tasks, `v15.6` matches `llama.cpp` (`131/150` vs. `132/150`, with exact ties on both GSM8K and MMLU-Pro) while decoding **3.05×–3.26× faster** (`2.51×` faster end-to-end wall time). On `effort=none`, `v15.6` also scored `143/164 (87.2% pass@1)` across the full canonical HumanEval-164 suite at `181.4 tok/s`.
 
 ---
 

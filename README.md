@@ -35,6 +35,19 @@ Evaluated apples-to-apples on the 31-task multi-reasoning benchmark ([`bench/tho
 
 *\*Included for scientific transparency: aggressive sub-4-bit MoE quantization or Top-1 draft routing pushes raw throughput up to 9.5–10× on short prompts but degrades multi-step reasoning — see [Section 5 of the Technical Write-Up](docs/TECHNICAL_WRITEUP.md#5-what-didnt-work--and-the-10x-mirage).*
 
+### Industry-Standard Benchmark Sanity Check (`effort=low`, `max_tokens=2048`)
+
+To verify that our optimizations do not degenerate on standard public benchmarks, we also ran [`bench/standard_evals.py`](bench/standard_evals.py) apples-to-apples against `llama.cpp` + DSpark (`UD-Q8_K_XL`) across **GSM8K**, **HumanEval (`pass@1`)**, and **MMLU-Pro (10-choice)** on the exact same M5 Max (`150` problems total per engine):
+
+| Benchmark | `llama.cpp` + DSpark (`UD-Q8_K_XL`) | **`InklingMetal4 v15.6` (Default)** | Quality Delta | Decode Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **GSM8K** (`openai/gsm8k`, 50 test) | 49/50 (98.0%) · 44.6 t/s · 273.6s | **49/50 (98.0%) · 143.2 t/s · 107.2s** | **0.0% (tie)** | **3.21×** |
+| **HumanEval** (`openai_humaneval`, 50 test) | 49/50 (98.0%) · 47.5 t/s · 489.9s | **48/50 (96.0%) · 154.7 t/s · 205.0s** | **-1 task** | **3.26×** |
+| **MMLU-Pro** (`TIGER-Lab/MMLU-Pro`, 50 strided) | 34/50 (68.0%) · 38.3 t/s · 942.4s | **34/50 (68.0%) · 117.0 t/s · 368.1s** | **0.0% (tie)** | **3.05×** |
+| **Total (150 tasks)** | **132/150 (88.0%) · 1,705.9s** | **131/150 (87.3%) · 680.3s** | **-0.7%** | **3.18× mean / 2.51× wall** |
+
+*(On `effort=none`, `v15.6` also completed full canonical HumanEval-164 at `143/164 = 87.2% pass@1` at `181.4 tok/s`, and GSM8K-50 at `49/50 = 98.0%` at `167.9 tok/s`.)*
+
 ---
 
 ## Quick Start
