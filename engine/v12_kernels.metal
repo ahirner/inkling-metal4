@@ -1062,16 +1062,17 @@ kernel void k_compact_tree_kv(
 }
 
 kernel void k_compact_tfeats(
-    device float*   tfeats   [[buffer(0)]], // [4, 8, D]
+    device float*   tfeats   [[buffer(0)]], // [4, max_b, D]
     constant uint&  D        [[buffer(1)]],
     constant uint&  src_b    [[buffer(2)]],
     constant uint&  count    [[buffer(3)]],
+    constant uint&  max_b    [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]) // x = D/4, y = 0..3
 {
     const uint i4 = gid.x, row = gid.y;
     const uint D4 = D >> 2;
     if (i4 >= D4 || row >= 4) return;
-    uint64_t base = uint64_t(row) * 8 * D;
+    uint64_t base = uint64_t(row) * max_b * D;
     for (uint d = 0; d < count; ++d) {
         ((device float4*)(tfeats + base + uint64_t(1 + d) * D))[i4] =
             ((device float4*)(tfeats + base + uint64_t(src_b + d) * D))[i4];

@@ -79,7 +79,7 @@ def chart_01_pareto():
             ha="left", va="center", fontsize=8.8, color=C_RED, style="italic")
 
     pareto_names = ["llama_cpp", "mlx_4bit_plain", "m4_q8_top8_exact", "m4_q4_top8_ds3_d0",
-                    "m4_v14_safe8_3_nd4_tree_d0", "m4_v156_nvfp4a_dk2_optk_q2"]
+                    "m4_v14_safe8_3_nd4_tree_d0", "m4_v16_nax_prefill", "m4_v156_nvfp4a_dk2_optk_q2"]
     pmap = {p["name"]: p for p in pts}
     ax.plot([pmap[n]["tps"] for n in pareto_names],
             [pmap[n]["pct"] for n in pareto_names],
@@ -87,9 +87,12 @@ def chart_01_pareto():
 
     for p in pts:
         n = p["name"]
-        if n == "m4_v156_nvfp4a_dk2_optk_q2":
-            ax.scatter(p["tps"], p["pct"], s=230, marker="*", color=C_GREEN,
-                       edgecolors="#064e3b", linewidths=1.2, zorder=6, label="Promoted v15.6 Default (0/31 degens)")
+        if n == "m4_v16_nax_prefill":
+            ax.scatter(p["tps"], p["pct"], s=250, marker="*", color=C_GREEN,
+                       edgecolors="#064e3b", linewidths=1.2, zorder=7, label="Promoted v16.0 Default (0/31 deg, 2,486 t/s NAX)")
+        elif n == "m4_v156_nvfp4a_dk2_optk_q2":
+            ax.scatter(p["tps"], p["pct"], s=110, marker="o", color="#10b981",
+                       edgecolors="#064e3b", linewidths=1.0, zorder=6, label="v15.6 Decode Default (162.7s wall)")
         elif n == "m4_v14_safe8_3_nd4_tree_d0":
             ax.scatter(p["tps"], p["pct"], s=115, color=C_BLUE,
                        edgecolors="#0c4a6e", linewidths=1.2, zorder=5, label="v14.5 Prev Default (27/28)")
@@ -120,7 +123,7 @@ def chart_01_pareto():
         ("m4_q8_top8_exact",           (84,  48),  "Q8 Exact Top-8\n84.5 t/s • 89.3%", C_SLATE),
         ("m4_q4_top8_ds3_d0",          (130, 58),  "v10.1 Q4A Top-8\n125.4 t/s • 92.9%", C_SLATE),
         ("m4_v14_safe8_3_nd4_tree_d0", (42,  101), "v14.5 SafeHighK 8/3\n136.0 t/s • 96.4% (27/28)", C_BLUE),
-        ("m4_v156_nvfp4a_dk2_optk_q2", (175, 100.5),"v15.6 DEFAULT (Promoted)\n147.7 t/s • 92.9% • 0 deg • 162.7s", C_GREEN),
+        ("m4_v16_nax_prefill",         (175, 100.5),"v16.0 DEFAULT (Promoted)\n146.8 t/s • 92.9% • 0 deg • 146.2s\n+ 2,486 t/s NAX Cold Prefill", C_GREEN),
         ("m4_v156_vq6_s16_dk2_optk",   (186, 76),  "Core-12 HAD64-Q2U_S16 (3 bpw)\n158.3 t/s • 82.1% (rejected)", C_PURPLE),
         ("m4_nvfp4_top3",              (198, 25),  "NVFP4 Top-3 + Asym1\n259.4 t/s • 3.6%", C_RED),
         ("m4_fast_v12_1",              (268, 25),  "v12.1 Q2 + Asym1 + d=3.25\n339.8 t/s (9.98×) • 0.0%", C_RED),
@@ -187,31 +190,32 @@ def chart_02_progression():
 
     w_labels = [
         "llama.cpp DSpark\n(85.7% acc)",
-        "Metal 4 Q8 Exact\n(89.3% acc)",
+        "MLX 4-bit DSpark\n(89.3% acc)",
         "v10.1 Q4A Top-8\n(92.9% acc)",
         "v14.5 NVFP4A 8/3\n(96.4% acc)",
-        "v15.6 NVFP4A 8/2\n(92.9%, 0 deg)",
+        "v15.6 OptK 8/2\n(92.9%, 0 deg)",
+        "v16.0 + NAX Prefill\n(92.9%, 0 deg)",
     ]
-    walls = [607.0, 315.6, 207.1, 171.1, 162.7]
-    w_cols = [C_AMBER, "#94a3b8", "#38bdf8", C_BLUE, C_GREEN]
+    walls = [607.0, 396.5, 207.1, 171.1, 162.7, 146.2]
+    w_cols = [C_AMBER, C_CYAN, "#38bdf8", C_BLUE, "#10b981", C_GREEN]
     y = np.arange(len(w_labels))
     hbars = ax2.barh(y, walls, height=0.56, color=w_cols, edgecolor="#1e293b", linewidth=0.7, zorder=3)
     ax2.invert_yaxis()
     for b, w in zip(hbars, walls):
         sp = 607.0 / w
         ax2.text(w + 12, b.get_y() + b.get_height() / 2, f"{w:.1f}s ({sp:.2f}×)",
-                 va="center", ha="left", fontsize=8.8, fontweight="bold" if w == 162.7 else "normal",
-                 color=C_GREEN if w == 162.7 else "#1e293b")
+                 va="center", ha="left", fontsize=8.6, fontweight="bold" if w == 146.2 else "normal",
+                 color=C_GREEN if w == 146.2 else "#1e293b")
 
     ax2.set_yticks(y)
-    ax2.set_yticklabels(w_labels, fontsize=8.6)
+    ax2.set_yticklabels(w_labels, fontsize=8.4)
     ax2.set_xlim(0, 760)
     ax2.set_xlabel("Total 31-Task Wall Time (seconds, lower is better)")
     ax2.set_title("End-to-End 31-Task Wall Time Speedup")
     ax2.grid(True, axis="x", zorder=0)
 
-    fig.suptitle("From 34.1 tok/s to 147.7 tok/s (3.73× Faster Full-Suite Wall Time, 0/31 Degenerates)",
-                 fontsize=13.5, fontweight="bold", y=1.02)
+    fig.suptitle("From 34.1 → 147.7 tok/s Decode & 2,486 tok/s NAX Prefill (4.15× Wall Speedup, 0/31 Degenerates)",
+                 fontsize=13.2, fontweight="bold", y=1.02)
     fig.savefig(OUT / "02_autoresearch_progression.png")
     plt.close(fig)
 
@@ -292,7 +296,7 @@ def chart_04_quality():
     d_llama = load_eval("llama_cpp")
     d_mlx   = load_eval("mlx_4bit_dspark")
     d_v145  = load_eval("m4_v14_safe8_3_nd4_tree_d0")
-    d_v156  = load_eval("m4_v156_nvfp4a_dk2_optk_q2")
+    d_v160  = load_eval("v16_nax_prefill")
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 5.1), gridspec_kw={"width_ratios": [1.48, 1.0], "wspace": 0.24})
 
@@ -307,7 +311,7 @@ def chart_04_quality():
     ax1.bar(x - 1.5*w, pcts(d_llama, cats, "by_category"), w, label="llama.cpp DSpark (46 t/s, 85.7%, 2 deg)", color=C_AMBER, edgecolor="#1e293b", lw=0.6, zorder=3)
     ax1.bar(x - 0.5*w, pcts(d_mlx,   cats, "by_category"), w, label="MLX 4-bit DSpark (64 t/s, 89.3%, 1 deg)", color=C_CYAN,  edgecolor="#1e293b", lw=0.6, zorder=3)
     ax1.bar(x + 0.5*w, pcts(d_v145,  cats, "by_category"), w, label="Metal 4 v14.5 (136 t/s, 96.4%, 1 deg)",    color=C_BLUE,  edgecolor="#1e293b", lw=0.6, zorder=3)
-    ax1.bar(x + 1.5*w, pcts(d_v156,  cats, "by_category"), w, label="Metal 4 v15.6 (148 t/s, 92.9%, 0 deg)",    color=C_GREEN, edgecolor="#1e293b", lw=0.6, zorder=3)
+    ax1.bar(x + 1.5*w, pcts(d_v160,  cats, "by_category"), w, label="Metal 4 v16.0 (147 t/s, 92.9%, 0 deg)",    color=C_GREEN, edgecolor="#1e293b", lw=0.6, zorder=3)
 
     ax1.set_xticks(x)
     ax1.set_xticklabels(cat_labels)
@@ -322,7 +326,7 @@ def chart_04_quality():
     b1 = ax2.bar(xe - 1.5*w, pcts(d_llama, effs, "by_effort"), w, color=C_AMBER, edgecolor="#1e293b", lw=0.6, zorder=3)
     b2 = ax2.bar(xe - 0.5*w, pcts(d_mlx,   effs, "by_effort"), w, color=C_CYAN,  edgecolor="#1e293b", lw=0.6, zorder=3)
     b3 = ax2.bar(xe + 0.5*w, pcts(d_v145,  effs, "by_effort"), w, color=C_BLUE,  edgecolor="#1e293b", lw=0.6, zorder=3)
-    b4 = ax2.bar(xe + 1.5*w, pcts(d_v156,  effs, "by_effort"), w, color=C_GREEN, edgecolor="#1e293b", lw=0.6, zorder=3)
+    b4 = ax2.bar(xe + 1.5*w, pcts(d_v160,  effs, "by_effort"), w, color=C_GREEN, edgecolor="#1e293b", lw=0.6, zorder=3)
 
     for grp in (b1, b2, b3, b4):
         for b in grp:
@@ -347,27 +351,30 @@ def chart_04_quality():
 
 
 def chart_05_cache_and_ecosystem():
-    """3-Tier Prefix KV Cache TTFT speedup + Direct Measured Ecosystem Comparison on Apple M5 Max."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.2), gridspec_kw={"width_ratios": [1.0, 1.38], "wspace": 0.62})
+    """Cold Prefill (v15.6 -> v16.0 NAX) + 3-Tier KV Cache + Direct Ecosystem Comparison on Apple M5 Max."""
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.2), gridspec_kw={"width_ratios": [1.08, 1.32], "wspace": 0.62})
 
-    cases = ["Sys-Prefix\n(312 tok)", "Multi-Turn\n(1,600 tok)", "Long-Ctx >32K\n(49,500 tok)"]
-    cold_ms   = [1089.8, 5970.0, 283600.0]
-    cached_ms = [47.2,   51.0,   398.0]
+    cases = ["1.1K Prompt\n(1,083 tok)", "4.3K Prompt\n(4,257 tok)", "47.6K–49.5K\n(>32K Long-Ctx)"]
+    v15_cold_ms = [4400.0, 21000.0, 283600.0]
+    v16_nax_ms  = [435.6,  1969.2,  29880.0]
+    cached_ms   = [4.8,    51.0,    398.0]
     x = np.arange(len(cases))
-    w = 0.34
-    ax1.bar(x - w/2, cold_ms,   w, label="Cold Prefill", color="#94a3b8", edgecolor="#1e293b", lw=0.6, zorder=3)
-    ax1.bar(x + w/2, cached_ms, w, label="3-Tier Prefix KV Hit", color=C_PURPLE, edgecolor="#1e293b", lw=0.6, zorder=3)
+    w = 0.25
+    ax1.bar(x - w, v15_cold_ms, w, label="v15.6 Cold (chunk=8)", color="#94a3b8", edgecolor="#1e293b", lw=0.6, zorder=3)
+    ax1.bar(x,     v16_nax_ms,  w, label="v16.0 Cold (Metal 4 NAX)", color=C_GREEN, edgecolor="#1e293b", lw=0.6, zorder=3)
+    ax1.bar(x + w, cached_ms,   w, label="3-Tier Prefix KV Hit", color=C_PURPLE, edgecolor="#1e293b", lw=0.6, zorder=3)
     ax1.set_yscale("log")
-    for i, (c, h) in enumerate(zip(cold_ms, cached_ms)):
-        ax1.text(i - w/2, c * 1.28, f"{c/1000:.1f}s" if c >= 1000 else f"{c:.0f}ms", ha="center", va="bottom", fontsize=8.2, color="#334155")
-        ax1.text(i + w/2, h * 1.28, f"{h:.0f}ms\n({c/h:.0f}×)", ha="center", va="bottom", fontsize=8.2, fontweight="bold", color=C_PURPLE)
+    for i, (c0, c1, h) in enumerate(zip(v15_cold_ms, v16_nax_ms, cached_ms)):
+        ax1.text(i - w, c0 * 1.28, f"{c0/1000:.1f}s", ha="center", va="bottom", fontsize=7.6, color="#475569")
+        ax1.text(i,     c1 * 1.28, f"{c1/1000:.1f}s" if c1 >= 1000 else f"{c1:.0f}ms", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C_GREEN)
+        ax1.text(i + w, h * 1.32,  f"{h:.1f}ms" if h < 10 else f"{h:.0f}ms", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C_PURPLE)
     ax1.set_xticks(x)
     ax1.set_xticklabels(cases)
-    ax1.set_ylim(10, 1200000)
+    ax1.set_ylim(1.5, 1600000)
     ax1.set_ylabel("Time to First Token — Log Scale (ms)")
-    ax1.set_title("262K 3-Tier Exact Prefix KV Cache")
+    ax1.set_title("10× NAX Cold Prefill + 3-Tier Prefix KV Cache")
     ax1.grid(True, axis="y", which="major", zorder=0)
-    ax1.legend(loc="upper left", fontsize=8.3, framealpha=0.95)
+    ax1.legend(loc="upper left", fontsize=7.9, framealpha=0.95)
 
     engines = [
         "llama.cpp Base\n(UD-Q8, no draft)",
@@ -375,30 +382,30 @@ def chart_05_cache_and_ecosystem():
         "MLX 4-bit + DSpark\n(89.3% • 396.5s wall)",
         "MLX 4-bit Plain\n(89.3% • 399.1s wall)",
         "InklingMetal4 v14.5\n(96.4% • 171.1s wall)",
-        "InklingMetal4 v15.6\n(92.9%, 0 deg • 162.7s)",
-        "InklingMetal4 v15.6\n(Peak Structured Code)",
+        "InklingMetal4 v16.0\n(92.9%, 0 deg • 146.2s)",
+        "InklingMetal4 v15.6/16\n(Peak Structured Code)",
     ]
-    vals = [34.05, 46.01, 63.56, 64.18, 135.98, 147.74, 230.10]
+    vals = [34.05, 46.01, 63.56, 64.18, 135.98, 146.82, 230.10]
     cols = [C_AMBER, C_AMBER, C_CYAN, C_CYAN, C_BLUE, C_GREEN, "#10b981"]
     y = np.arange(len(engines))
     bars = ax2.barh(y, vals, height=0.58, color=cols, edgecolor="#1e293b", lw=0.7, zorder=3)
     ax2.invert_yaxis()
 
     for i, (b, v) in enumerate(zip(bars, vals)):
-        extra = " (84.7 peak)" if i == 2 else f" ({v/34.05:.2f}×)"
+        extra = " (84.7 peak)" if i == 2 else (" (+2,486 NAX prefill)" if i == 5 else f" ({v/34.05:.2f}×)")
         ax2.text(v + 5, b.get_y() + b.get_height() / 2, f"{v:.1f} tok/s{extra}", va="center", ha="left",
-                 fontsize=8.3, fontweight="bold" if i in (5, 6) else "normal",
+                 fontsize=8.1, fontweight="bold" if i in (5, 6) else "normal",
                  color=C_GREEN if i in (5, 6) else "#1e293b")
 
     ax2.set_yticks(y)
     ax2.set_yticklabels(engines, fontsize=8.3)
-    ax2.set_xlim(0, 325)
+    ax2.set_xlim(0, 345)
     ax2.set_xlabel("Direct Measured Decode Throughput on Same M5 Max (tok/s)")
     ax2.set_title("Apples-to-Apples Ecosystem Benchmark (All Direct Measured)")
     ax2.grid(True, axis="x", zorder=0)
 
-    fig.suptitle("Production Readiness: 713× Long-Context KV Reuse & Direct M5 Max Ecosystem Comparison",
-                 fontsize=13.2, fontweight="bold", y=1.02)
+    fig.suptitle("Production Readiness: 10× NAX Cold Prefill (2,486 t/s vs 2,220 MLX) & Direct M5 Max Comparison",
+                 fontsize=12.8, fontweight="bold", y=1.02)
     fig.savefig(OUT / "05_prefix_kv_cache_and_ecosystem.png")
     plt.close(fig)
 

@@ -2,13 +2,14 @@
 
 A custom, zero-dependency C++20 / Objective-C++ / Apple Metal 4 inference engine built from scratch to push **Thinking Machines Lab's Inkling-2-Mini** (26.1B physical / 48 logical looped MoE layers + DSpark semi-autoregressive drafter) to the hardware memory-bandwidth roofline of **Apple Silicon (M5 Max)**.
 
-Through **122 structured Autoresearch experiments** and **21 full 31-task multi-reasoning evaluations (651 runs)** — including direct apples-to-apples benchmarks against both `llama.cpp` and `internet-projects/inkling2-mlx` (`v0.2.8`) on the exact same M5 Max — `InklingMetal4 v15.6` achieves:
+Through **131 structured Autoresearch experiments** and **22 full 31-task multi-reasoning evaluations (682 runs)** — including direct apples-to-apples benchmarks against both `llama.cpp` and `internet-projects/inkling2-mlx` (`v0.2.8`) on the exact same M5 Max — `InklingMetal4 v16.0` achieves:
 
-- **147.7 tok/s mean decode** (**230.1 tok/s peak** on structured code/JSON) — **4.34×** faster than baseline `llama.cpp` (`34.05 tok/s`), **3.21×** faster than `llama.cpp` + DSpark (`46.01 tok/s`), and **2.30×** faster than `inkling2-mlx` 4-bit (`64.18 tok/s` plain / `63.56 tok/s` + DSpark)
-- **3.73× faster end-to-end 31-task wall time** than `llama.cpp` (`162.7s` vs. `607.0s`) and **2.44× faster** than `inkling2-mlx` (`396.5s`)
-- **92.9% core accuracy (26/28) with 0/31 degenerate outputs** — beating both `llama.cpp` (`24/28 = 85.7%`, `2` degens) and `inkling2-mlx` 4-bit (`25/28 = 89.3%`, `1` degen), hitting **6/6 Math**, **5/5 Logic**, **4/4 Long-Context**, **3/3 Agentic Tool Calling**, and **7/8 `high`-effort reasoning** (and `v14.5` option reaches **27/28 = 96.4%** at `136.0 tok/s` / `171.1s`)
+- **146.8–147.7 tok/s mean decode** (**221–230 tok/s peak** on structured code/JSON) — **4.31×–4.34×** faster than baseline `llama.cpp` (`34.05 tok/s`), **3.19×–3.21×** faster than `llama.cpp` + DSpark (`46.01 tok/s`), and **2.29×–2.30×** faster than `inkling2-mlx` 4-bit (`64.18 tok/s` plain / `63.56 tok/s` + DSpark)
+- **2,486 tok/s cold prefill on live server** (**2,531 tok/s** CLI / **2,963 tok/s** peak chunk) via **Metal 4.0 Hardware Neural Accelerators (`mpp::tensor_ops::matmul2d`)** — a **10.1× cold-prefill speedup** over `v15.6` (`~247 tok/s`), beating `inkling2-mlx`'s `2,220 tok/s` by **+12%**, and cutting 47.6K-token cold prefill from `283.6s` → **`29.9s`** (`1,592 tok/s`)
+- **4.15× faster end-to-end 31-task wall time** than `llama.cpp` (`146.2s` vs. `607.0s`) and **2.71× faster** than `inkling2-mlx` (`396.5s`)
+- **92.9% core accuracy (26/28) with 0/31 degenerate outputs** — beating both `llama.cpp` (`24/28 = 85.7%`, `2` degens) and `inkling2-mlx` 4-bit (`25/28 = 89.3%`, `1` degen), hitting **6/6 Coding**, **6/6 Math**, **4/4 IFEval**, **4/4 Long-Context**, **3/3 Agentic Tool Calling**, **11/11 `low`-effort**, and **7/8 `high`-effort** (and `v14.5` option reaches **27/28 = 96.4%** at `136.0 tok/s` / `171.1s`)
 - **529.7 GB/s achieved MoE bandwidth** — **99.1%** of Apple M5 Max's measured `534.6 GB/s` DRAM peak via 128B-aligned interleaved split `NVFP4A` and 100%-lane tail-packing
-- **262,144-token context + 3-tier exact prefix KV cache** (`0.004s` cached TTFT on `local-model bench`, **117×** on 1.6K turns, **713×** on 49.5K long-context turns)
+- **262,144-token context + 3-tier exact prefix KV cache** (`4.8 ms` cached TTFT on 1.1K prompts, `398 ms` on 49.5K long-context turns — **75×** faster even than our 29.9s NAX cold prefill)
 - **Drop-in OpenAI-compatible server** supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, `reasoning_effort` (`none`/`low`/`high`), and tool calling
 
 > **Deep Dive:** Read the full engineering story, architecture diagrams, kernel roofline math, negative results, and fair Apple Silicon ecosystem comparison in **[`docs/TECHNICAL_WRITEUP.md`](docs/TECHNICAL_WRITEUP.md)**.
@@ -29,7 +30,8 @@ Evaluated apples-to-apples on the 31-task multi-reasoning benchmark ([`bench/tho
 | `MLX` 4-bit + DSpark (`block 4`, auto-off) | 25/28 (89.3%) | 5/8 | 1 | 63.56 tok/s | 84.7 | 396.5s | 1.53× |
 | `InklingMetal4 v10.1` (`Q4A` + Top-8 + DSpark3) | 26/28 (92.9%) | 6/8 | 2 | 125.36 tok/s | 195.2 | 207.1s | 2.93× |
 | `InklingMetal4 v14.5` (`NVFP4A` + `SafeHighK 8/3` + Tree) | **27/28 (96.4%)** | **7/8** | 1 | 135.98 tok/s | 242.8 | 171.1s | 3.55× |
-| **`InklingMetal4 v15.6` (`NVFP4A` + `8/2` + `Optimal-K` + `DS-Q2`)** | **26/28 (92.9%)** | **7/8** | **0** | **147.74 tok/s** | **230.1** | **162.7s** | **3.73×** |
+| `InklingMetal4 v15.6` (`NVFP4A` + `8/2` + `Optimal-K` + `DS-Q2`) | 26/28 (92.9%) | 7/8 | 0 | 147.74 tok/s | 230.1 | 162.7s | 3.73× |
+| **`InklingMetal4 v16.0` (+ Metal 4 NAX Cold Prefill `2,486 t/s`)** | **26/28 (92.9%)** | **7/8** | **0** | **146.82 tok/s** | **221.0** | **146.2s** | **4.15×** |
 | `InklingMetal4 v15.6` (`Core-12 HAD64-Q2U_S16`, 3 bpw)* | 23/28 (82.1%) | 5/8 | 2 | 158.31 tok/s | 265.5 | 186.5s | 3.25× |
 | `InklingMetal4 v12.1` (`All-24 Q2 + Asym1 + d=3.25`)* | 0/28 (0.0%) | 0/8 | 20 | 339.82 tok/s | 430.9 | 194.8s | *(collapsed)* |
 
@@ -81,7 +83,7 @@ Leaving all 48 native `NVFP4` MoE expert tensors untouched while quantizing only
 
 ### 3. Run the CLI Benchmark & GPU Profiler
 ```bash
-# Quick decode benchmark (v15.6 default configuration)
+# Quick decode benchmark (v16.0 default configuration)
 ./build/inkling_metal4 models/inkling-surg-q4_0-outq4_0.gguf \
   --dspark models/dspark-surg-q4.gguf \
   --nvfp4a --moe-v12-mode 1 --moe-draft-k 2 \
@@ -152,6 +154,7 @@ make charts
 │   ├── v15_vq_kernels.metal      # Zero-LUT Hadamard 64-pt FWHT + HAD64-Q2U_S16/S32/S64 MoE kernels
 │   ├── v15_vq_tables.metal       # Rademacher sign tables for 64-pt Hadamard rotation
 │   ├── v15_fast_dense.metal      # Fused DSpark k_add_rms_multi + 2-tile 8×16 MMA experiments
+│   ├── v16_prefill_kernels.metal # Metal 4.0 Neural Accelerator (mpp::tensor_ops::matmul2d) prefill & FlashAttn
 │   └── tok_bridge.cpp            # 28-line GGUF tokenizer FFI bridge
 ├── scripts/
 │   ├── metal4_server.py          # Zero-dep OpenAI Chat + Responses API server (SSE, tool calls)
@@ -163,9 +166,9 @@ make charts
 │   ├── eval_harness.py           # Immutable 4-prompt throughput & quality smoke harness
 │   ├── thorough_eval.py          # 31-task multi-reasoning benchmark (6 domains × 3 efforts)
 │   └── baseline_reference.json   # Baseline outputs & reference metrics
-├── results/                      # All 125+ checked-in JSON benchmark & 31-task eval logs
-├── results.tsv                   # Append-only 122-experiment Autoresearch ledger
-├── EXPERIMENTS.md                # Full narrative lab notebook (EXP-000 → EXP-121)
+├── results/                      # All 130+ checked-in JSON benchmark & 31-task eval logs
+├── results.tsv                   # Append-only 131-experiment Autoresearch ledger
+├── EXPERIMENTS.md                # Full narrative lab notebook (EXP-000 → EXP-130)
 └── program.md                    # Autoresearch specification, roofline math, & tracks
 ```
 

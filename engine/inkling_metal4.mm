@@ -81,6 +81,31 @@ struct UniqueExpList {
     uint8_t  tok_k[64][8];
 };
 
+struct PrefillMoeGroup {
+    uint32_t n_tiles;
+    uint32_t exp_off[129];
+    uint32_t exp_cnt[128];
+    uint16_t tile_eid[512];
+    uint16_t tile_off[512];
+    uint16_t tile_cnt[512];
+    uint16_t pair_tok[5120];
+    uint8_t  pair_slot[5120];
+    uint16_t tok_slot_pos[5120];
+};
+
+struct PrefillAttnParams {
+    uint32_t pos0, B, is_swa, swa_window, kv_capacity, rel_extent;
+    float kq_scale;
+};
+
+struct QKVPrefillParams {
+    uint64_t w_blk[8];
+    uint32_t m_rows[8];
+    uint32_t tile_start[9];
+    uint32_t x_idx[8];
+    uint32_t n_mats, K, B;
+};
+
 struct TensorRef { uint64_t offset = 0; uint64_t n_elem = 0; uint64_t q4a_blk = 0; uint64_t q2_blk = 0; uint32_t type = 0; bool valid = false; bool has_q4a = false; bool has_q2 = false; };
 
 struct PoolRouterParams {
@@ -142,7 +167,7 @@ public:
     static constexpr uint32_t D = 2304, H = 24, HKV = 8, HD = 128, D_REL = 16;
     static constexpr uint32_t REL_EXT = 1024, SWA_WIN = 1024;
     static constexpr uint32_t N_PHYS = 24, CORE_START = 6, CORE_END = 18, N_PASSES = 3, N_SLOTS = 48;
-    static constexpr uint32_t FF_EXP = 1152, V_UNPAD = 200058, MAX_B = 8;
+    static constexpr uint32_t FF_EXP = 1152, V_UNPAD = 200058, MAX_B = 8, PREF_MAX_B = 640;
     static constexpr uint32_t DS_LAYERS = 3, DS_FF = 9216;
 
     GGUFFile gguf, ds_gguf;
@@ -180,6 +205,9 @@ public:
     id<MTLComputePipelineState> p_moe_uniq, p_moe_gu_dedup_nvfp4, p_moe_dn_dedup_nvfp4, p_moe_gu_dedup_nvfp4_v12, p_moe_dn_dedup_nvfp4_v12, p_moe_red8, p_moe_red8_masked;
     id<MTLComputePipelineState> p_q_nvfp4_nf3, p_moe_gu_nf3_b1, p_moe_dn_par_nf3_b1, p_moe_gu_dedup_nf3, p_moe_dn_dedup_nf3;
     id<MTLComputePipelineState> p_repack_nvfp4a_gu, p_repack_nvfp4a_dn, p_moe_gu_nvfp4a_dedup, p_moe_dn_nvfp4a_dedup;
+    id<MTLComputePipelineState> p_f32_to_f16, p_gemm_q4a_nax, p_fused_qkv_q4a_nax, p_loop_dn_q4a_prefill, p_loop_dn_q4a_nax, p_loop_ap_q4a_nax;
+    id<MTLComputePipelineState> p_moe_prefill_group, p_moe_gather_x_half, p_moe_gu_nvfp4a_prefill, p_moe_dn_nvfp4a_prefill, p_moe_red8_packed, p_flash_attn_prefill;
+    id<MTLComputePipelineState> p_shortconv_prefill, p_shortconv_save, p_mega_qkvr_prefill, p_mega_qkvr_save;
     id<MTLComputePipelineState> p_fwht64, p_fwht64_masked, p_q_nvfp4_vq4, p_q_nvfp4_q2s32, p_q_nvfp4_q2s16, p_q_nvfp4_vq3, p_moe_gu_vq4, p_moe_dn_vq4, p_moe_gu_vq3, p_moe_dn_vq3;
     id<MTLComputePipelineState> p_compact_tree_kv, p_compact_tfeats;
     id<MTLComputePipelineState> p_lm_q4, p_lm_q4a_b1, p_lm_q8, p_lm_bf16, p_argmax2, p_argmax2_val, p_copy;
@@ -203,7 +231,7 @@ public:
     TensorRef ds_hidden_out, ds_hidden_out_b, ds_joint_w, ds_joint_b, ds_markov_w1;
     DSparkLayer ds_layers[DS_LAYERS];
 
-    uint32_t full_ctx = 4096, swa_cap = 1040;
+    uint32_t full_ctx = 4096, swa_cap = 1792;
     id<MTLBuffer> k_cache[N_SLOTS], v_cache[N_SLOTS];
     id<MTLBuffer> b_conv_k_all, b_conv_v_all, b_conv_attn_all, b_conv_mlp_all;
     id<MTLBuffer> b_conv_k_his_all, b_conv_v_his_all, b_conv_attn_his_all, b_conv_mlp_his_all;
@@ -211,9 +239,9 @@ public:
     // Target scratch
     id<MTLBuffer> b_tokens, b_cur, b_inpSA, b_prelude, b_bank, b_bank_out;
     id<MTLBuffer> b_blocks, b_mix_out, b_mix_norm, b_ctrl_out, b_msgs, b_msgs_norm;
-    id<MTLBuffer> b_q, b_k, b_v, b_k_c, b_v_c, b_r, b_sink, b_gate, b_dyn_k, b_dyn_v, b_attn_o, b_wo;
+    id<MTLBuffer> b_q, b_q_h, b_k, b_v, b_k_c, b_v_c, b_r, b_sink, b_gate, b_dyn_k, b_dyn_v, b_attn_o, b_wo;
     id<MTLBuffer> b_ap_m, b_ap_l, b_ap_o;
-    id<MTLBuffer> b_ffn_inp, b_ffn_x, b_ffn_x_h, b_router_p, b_router_s, b_top_ids, b_top_w, b_moe_h, b_moe_h_h, b_moe_y, b_moe_ypart, b_ulist;
+    id<MTLBuffer> b_ffn_inp, b_ffn_x, b_ffn_x_h, b_pref_x_h, b_moe_x_pack, b_router_p, b_router_s, b_top_ids, b_top_w, b_moe_h, b_moe_h_h, b_moe_y, b_moe_ypart, b_ulist, b_moe_pgroup;
     id<MTLBuffer> b_loop_packed, b_loop_gate;
     id<MTLBuffer> b_pval, b_pid, b_tok_out, b_max_val, b_draft_val, b_dummy;
 
@@ -237,6 +265,7 @@ public:
     float    cfg_tau = 0.0f, cfg_accept_delta = 0.0f, cfg_conf_boost = 0.0f;
     float    cfg_tree_thresh = 0.0f, cfg_chain_thresh = 0.0f;
     uint32_t cfg_tree_b_k = 2;
+    uint32_t cfg_pref_chunk = 640;
     bool     cfg_ngram = false, cfg_prefix_cache = true;
     bool     cfg_dspark_q2 = false, cfg_dspark_lm_q2 = false, cfg_lm_q2 = false;
     double   last_gpu_ms = 0.0;
@@ -309,9 +338,11 @@ public:
         size_t aligned_len = (gguf.file_size + 16383ULL) & ~16383ULL;
         weightsBuf = [dev newBufferWithBytesNoCopy:gguf.base length:aligned_len options:MTLResourceStorageModeShared deallocator:nil];
 
-        // Concatenate kernels.metal + dspark_kernels.metal + v8 + v9 + v10 + v11 + v12 + v15_vq
+        // Concatenate kernels.metal + dspark_kernels.metal + v8 + v9 + v10 + v11 + v12 + v15_vq (Metal 3.x)
+        // Compile v16_prefill_kernels.metal separately with Metal 4.0 (mpp::tensor_ops::matmul2d Neural Accelerators!)
         std::string v8_path = "engine/v8_kernels.metal", v9_path = "engine/v9_kernels.metal", v10_path = "engine/v10_kernels.metal", v11_path = "engine/v11_kernels.metal", v12_path = "engine/v12_kernels.metal";
         std::string v15t_path = "engine/v15_vq_tables.metal", v15k_path = "engine/v15_vq_kernels.metal", v15d_path = "engine/v15_fast_dense.metal";
+        std::string v16p_path = "engine/v16_prefill_kernels.metal";
         auto slash = metal_path.find_last_of('/');
         if (slash != std::string::npos) {
             std::string dir = metal_path.substr(0, slash + 1);
@@ -323,9 +354,10 @@ public:
             v15t_path = dir + "v15_vq_tables.metal";
             v15k_path = dir + "v15_vq_kernels.metal";
             v15d_path = dir + "v15_fast_dense.metal";
+            v16p_path = dir + "v16_prefill_kernels.metal";
         }
-        std::ifstream mf(metal_path), dmf(ds_metal_path), v8f(v8_path), v9f(v9_path), v10f(v10_path), v11f(v11_path), v12f(v12_path), v15tf(v15t_path), v15kf(v15k_path), v15df(v15d_path);
-        if (!mf || !dmf || !v8f || !v9f || !v10f || !v11f || !v12f || !v15tf || !v15kf || !v15df) throw std::runtime_error("Cannot read Metal shader files (incl. v8..v15)");
+        std::ifstream mf(metal_path), dmf(ds_metal_path), v8f(v8_path), v9f(v9_path), v10f(v10_path), v11f(v11_path), v12f(v12_path), v15tf(v15t_path), v15kf(v15k_path), v15df(v15d_path), v16pf(v16p_path);
+        if (!mf || !dmf || !v8f || !v9f || !v10f || !v11f || !v12f || !v15tf || !v15kf || !v15df || !v16pf) throw std::runtime_error("Cannot read Metal shader files (incl. v8..v16)");
         std::stringstream ss; ss << mf.rdbuf() << "\n" << dmf.rdbuf() << "\n" << v8f.rdbuf() << "\n" << v9f.rdbuf() << "\n" << v10f.rdbuf() << "\n" << v11f.rdbuf() << "\n" << v12f.rdbuf() << "\n" << v15tf.rdbuf() << "\n" << v15kf.rdbuf() << "\n" << v15df.rdbuf();
         NSString* src = [NSString stringWithUTF8String:ss.str().c_str()];
         MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -333,6 +365,13 @@ public:
         NSError* err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
         if (!lib) throw std::runtime_error(std::string("Metal compile error:\n") + err.localizedDescription.UTF8String);
+
+        std::stringstream ss16; ss16 << v16pf.rdbuf();
+        MTLCompileOptions* opts4 = [MTLCompileOptions new];
+        opts4.languageVersion = MTLLanguageVersion4_0;
+        opts4.mathMode = MTLMathModeFast;
+        id<MTLLibrary> lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss16.str().c_str()] options:opts4 error:&err];
+        if (!lib4) throw std::runtime_error(std::string("Metal 4.0 v16 compile error:\n") + err.localizedDescription.UTF8String);
 
         p_embed_bf16   = makePSO(lib, @"k_embed_norm_bf16");
         p_embed_q8     = makePSO(lib, @"k_embed_norm_q8_0");
@@ -437,6 +476,22 @@ public:
         p_moe_dn_vq3         = makePSO(lib, @"k_moe_dn_vq3_dedup");
         p_compact_tree_kv    = makePSO(lib, @"k_compact_tree_kv");
         p_compact_tfeats     = makePSO(lib, @"k_compact_tfeats");
+        p_f32_to_f16            = makePSO(lib4, @"k_f32_to_f16");
+        p_gemm_q4a_nax          = makePSO(lib4, @"k_gemm_q4a_nax");
+        p_fused_qkv_q4a_nax     = makePSO(lib4, @"k_fused_qkv_q4a_nax");
+        p_loop_dn_q4a_prefill   = makePSO(lib4, @"k_loop_down_q4a_prefill");
+        p_loop_dn_q4a_nax       = makePSO(lib4, @"k_loop_down_q4a_nax");
+        p_loop_ap_q4a_nax       = makePSO(lib4, @"k_loop_apply_q4a_nax");
+        p_moe_prefill_group     = makePSO(lib4, @"k_moe_prefill_group");
+        p_moe_gather_x_half     = makePSO(lib4, @"k_moe_gather_x_half");
+        p_moe_gu_nvfp4a_prefill = makePSO(lib4, @"k_moe_gu_nvfp4a_nax");
+        p_moe_dn_nvfp4a_prefill = makePSO(lib4, @"k_moe_dn_nvfp4a_nax");
+        p_moe_red8_packed       = makePSO(lib4, @"k_moe_red8_packed");
+        p_flash_attn_prefill    = makePSO(lib4, @"k_flash_attn_prefill_nax");
+        p_shortconv_prefill     = makePSO(lib4, @"k_shortconv_prefill");
+        p_shortconv_save        = makePSO(lib4, @"k_shortconv_save_state");
+        p_mega_qkvr_prefill     = makePSO(lib4, @"k_mega_qkvr_prefill");
+        p_mega_qkvr_save        = makePSO(lib4, @"k_mega_qkvr_save_state");
         p_moe_red8     = makePSO(lib, @"k_moe_reduce8");
         p_moe_red8_masked = makePSO(lib, @"k_moe_reduce8_masked");
         p_lm_q4        = makePSO(lib, @"k_lm_head_argmax_stage1_q4_0");
@@ -552,47 +607,51 @@ public:
         b_conv_attn_his_all = allocBuf(uint64_t(N_SLOTS) * MAX_B * D * 3 * sizeof(float));
         b_conv_mlp_his_all  = allocBuf(uint64_t(N_SLOTS) * MAX_B * D * 3 * sizeof(float));
 
-        b_tokens = allocBuf(MAX_B * sizeof(int32_t));
-        b_cur = allocBuf(MAX_B * D * sizeof(float));
-        b_inpSA = allocBuf(MAX_B * D * sizeof(float));
-        b_prelude = allocBuf(MAX_B * D * sizeof(float));
-        b_bank = allocBuf(MAX_B * D * sizeof(float));
-        b_bank_out = allocBuf(MAX_B * D * sizeof(float));
-        b_blocks = allocBuf(5 * MAX_B * D * sizeof(float));
-        b_mix_out = allocBuf(4 * MAX_B * D * sizeof(float));
-        b_mix_norm = allocBuf(4 * MAX_B * D * sizeof(float));
-        b_ctrl_out = allocBuf(4 * MAX_B * D * sizeof(float));
-        b_msgs = allocBuf(4 * MAX_B * D * sizeof(float));
-        b_msgs_norm = allocBuf(4 * MAX_B * D * sizeof(float));
-        b_q = allocBuf(MAX_B * H * HD * sizeof(float));
-        b_k = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        b_v = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        b_k_c = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        b_v_c = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        b_r = allocBuf(MAX_B * H * D_REL * sizeof(float));
-        b_sink = allocBuf(MAX_B * H * sizeof(float));
-        b_gate = allocBuf(MAX_B * H * HD * sizeof(float));
-        b_dyn_k = allocBuf(MAX_B * HKV * 4 * sizeof(float));
-        b_dyn_v = allocBuf(MAX_B * HKV * 4 * sizeof(float));
-        b_attn_o = allocBuf(MAX_B * H * HD * sizeof(float));
+        b_tokens = allocBuf(PREF_MAX_B * sizeof(int32_t));
+        b_cur = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_inpSA = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_prelude = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_bank = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_bank_out = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_blocks = allocBuf(5 * PREF_MAX_B * D * sizeof(float));
+        b_mix_out = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_mix_norm = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_ctrl_out = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_msgs = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_msgs_norm = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_q = allocBuf(PREF_MAX_B * H * HD * sizeof(float));
+        b_q_h = allocBuf(PREF_MAX_B * H * HD * sizeof(uint16_t));
+        b_k = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        b_v = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        b_k_c = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        b_v_c = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        b_r = allocBuf(PREF_MAX_B * H * D_REL * sizeof(float));
+        b_sink = allocBuf(PREF_MAX_B * H * sizeof(float));
+        b_gate = allocBuf(PREF_MAX_B * H * HD * sizeof(float));
+        b_dyn_k = allocBuf(PREF_MAX_B * HKV * 4 * sizeof(float));
+        b_dyn_v = allocBuf(PREF_MAX_B * HKV * 4 * sizeof(float));
+        b_attn_o = allocBuf(PREF_MAX_B * H * HD * sizeof(float));
         b_ap_m = allocBuf(MAX_B * H * 8 * sizeof(float));
         b_ap_l = allocBuf(MAX_B * H * 8 * sizeof(float));
         b_ap_o = allocBuf(MAX_B * H * 8 * HD * sizeof(float));
-        b_wo = allocBuf(MAX_B * D * sizeof(float));
-        b_ffn_inp = allocBuf(MAX_B * D * sizeof(float));
-        b_ffn_x = allocBuf(MAX_B * D * sizeof(float));
-        b_ffn_x_h = allocBuf(MAX_B * D * sizeof(uint16_t));
-        b_router_p = allocBuf(MAX_B * 128 * sizeof(float));
-        b_router_s = allocBuf(MAX_B * 128 * sizeof(float));
-        b_top_ids = allocBuf(MAX_B * 8 * sizeof(int32_t));
-        b_top_w = allocBuf(MAX_B * 8 * sizeof(float));
-        b_moe_h = allocBuf(MAX_B * 8 * FF_EXP * sizeof(float));
-        b_moe_h_h = allocBuf(MAX_B * 8 * FF_EXP * sizeof(uint16_t));
-        b_moe_y = allocBuf(MAX_B * D * sizeof(float));
-        b_moe_ypart = allocBuf(MAX_B * 8 * D * sizeof(float));
+        b_wo = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_ffn_inp = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_ffn_x = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_ffn_x_h = allocBuf(PREF_MAX_B * D * sizeof(uint16_t));
+        b_pref_x_h = allocBuf(6 * PREF_MAX_B * H * HD * sizeof(uint16_t));
+        b_moe_x_pack = allocBuf(PREF_MAX_B * 8 * D * sizeof(uint16_t));
+        b_router_p = allocBuf(PREF_MAX_B * 128 * sizeof(float));
+        b_router_s = allocBuf(PREF_MAX_B * 128 * sizeof(float));
+        b_top_ids = allocBuf(PREF_MAX_B * 8 * sizeof(int32_t));
+        b_top_w = allocBuf(PREF_MAX_B * 8 * sizeof(float));
+        b_moe_h = allocBuf(PREF_MAX_B * 8 * FF_EXP * sizeof(float));
+        b_moe_h_h = allocBuf(PREF_MAX_B * 8 * FF_EXP * sizeof(uint16_t));
+        b_moe_y = allocBuf(PREF_MAX_B * D * sizeof(float));
+        b_moe_ypart = allocBuf(PREF_MAX_B * 8 * D * sizeof(float));
         b_ulist = allocBuf(sizeof(UniqueExpList));
-        b_loop_packed = allocBuf(3 * MAX_B * 2 * D * sizeof(float));
-        b_loop_gate   = allocBuf(3 * MAX_B * 64 * sizeof(float));
+        b_moe_pgroup = allocBuf(sizeof(PrefillMoeGroup));
+        b_loop_packed = allocBuf(3 * PREF_MAX_B * 2 * D * sizeof(float));
+        b_loop_gate   = allocBuf(3 * PREF_MAX_B * 64 * sizeof(float));
         uint32_t n_tgs = (V_UNPAD + 511) / 512;
         b_pval = allocBuf(MAX_B * n_tgs * sizeof(float));
         b_pid  = allocBuf(MAX_B * n_tgs * sizeof(int32_t));
@@ -600,7 +659,7 @@ public:
         b_max_val = allocBuf(MAX_B * sizeof(float));
         b_draft_val = allocBuf(MAX_B * sizeof(float));
         b_dummy = allocBuf(256);
-        b_tfeats = allocBuf(4 * MAX_B * D * sizeof(float));
+        b_tfeats = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
 
         // Repack all target Q4_0 non-MoE weights into 16B-aligned split-scale Q4A!
         {
@@ -627,8 +686,10 @@ public:
         }
 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        printf("InklingMetal4 v15.6 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s)\n",
-               ms, gguf.file_size / 1e9, q4aQsBuf ? "ON" : "OFF", has_dspark ? "ON (28.8MB SLC folded Markov)" : "OFF");
+        printf("InklingMetal4 v16.0 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s, NAX-prefill=%s)\n",
+               ms, gguf.file_size / 1e9, q4aQsBuf ? "ON" : "OFF",
+               has_dspark ? "ON (28.8MB SLC folded Markov)" : "OFF",
+               p_gemm_q4a_nax ? "ON" : "OFF");
     }
 
     void repackQ4ATensors(id<MTLBuffer> srcBuf, std::vector<TensorRef*>& refs,
@@ -1048,10 +1109,10 @@ public:
             ds_v_cache[i] = allocBuf(uint64_t(cap) * HKV * HD * sizeof(uint16_t));
         }
 
-        ds_b_ctx        = allocBuf(MAX_B * D * sizeof(float));
-        ds_b_kctx       = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        ds_b_vctx       = allocBuf(MAX_B * HKV * HD * sizeof(float));
-        ds_b_frnn_batch = allocBuf(MAX_B * D * sizeof(float));
+        ds_b_ctx        = allocBuf(PREF_MAX_B * D * sizeof(float));
+        ds_b_kctx       = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        ds_b_vctx       = allocBuf(PREF_MAX_B * HKV * HD * sizeof(float));
+        ds_b_frnn_batch = allocBuf(PREF_MAX_B * D * sizeof(float));
         ds_b_frnn       = allocBuf(D * sizeof(float));
         ds_b_x          = allocBuf(MAX_B * D * sizeof(float));
         ds_b_xn         = allocBuf(MAX_B * D * sizeof(float));
@@ -1261,11 +1322,36 @@ public:
         cur_pos = (uint32_t)ck.tokens.size();
     }
 
+    void encodeCastF32ToF16(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, uint64_t soff,
+                            id<MTLBuffer> dst, uint64_t doff, uint32_t n_elem) {
+        uint32_t n4 = n_elem >> 2;
+        [enc setComputePipelineState:p_f32_to_f16];
+        [enc setBuffer:src offset:soff atIndex:0];
+        [enc setBuffer:dst offset:doff atIndex:1];
+        [enc setBytes:&n4 length:4 atIndex:2];
+        [enc dispatchThreads:MTLSizeMake(n4, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+
+    void encodeGemmQ4ANaxHalfX(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> wbuf, const TensorRef& W,
+                               id<MTLBuffer> X_h, uint64_t xh_off, id<MTLBuffer> Y, uint64_t y_off,
+                               uint32_t M, uint32_t K, uint32_t B) {
+        GemvParams p{M, K, B};
+        id<MTLBuffer> qsBuf = (wbuf == dsWeightsBuf) ? dsQ4aQsBuf : q4aQsBuf;
+        id<MTLBuffer> dBuf  = (wbuf == dsWeightsBuf) ? dsQ4aDBuf  : q4aDBuf;
+        [enc setComputePipelineState:p_gemm_q4a_nax];
+        [enc setBuffer:qsBuf offset:W.q4a_blk * 16 atIndex:0];
+        [enc setBuffer:dBuf  offset:W.q4a_blk * 2  atIndex:1];
+        [enc setBuffer:X_h offset:xh_off atIndex:2];
+        [enc setBuffer:Y offset:y_off atIndex:3];
+        [enc setBytes:&p length:sizeof(p) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
     void encodeGemvBuf(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> wbuf, const TensorRef& W,
                        id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, uint64_t y_off,
                        uint32_t M, uint32_t K, uint32_t B) {
         GemvParams p{M, K, B};
-        if (W.has_q2 && wbuf == weightsBuf) {
+        if (W.has_q2 && wbuf == weightsBuf && B <= MAX_B) {
             [enc setComputePipelineState:(B == 1 ? p_gemv_q2_b1 : p_gemv_q2_fc[B])];
             [enc setBuffer:attnQ2QsBuf offset:W.q2_blk * 8 atIndex:0];
             [enc setBuffer:attnQ2DBuf  offset:W.q2_blk * 4 atIndex:1];
@@ -1275,7 +1361,7 @@ public:
             [enc dispatchThreadgroups:MTLSizeMake((B == 1 ? (M + 7) / 8 : (M + 15) / 16), 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             return;
         }
-        if (W.has_q4a && wbuf == dsWeightsBuf && cfg_dspark_q2 && dsQ2QsBuf && B >= 2) {
+        if (W.has_q4a && wbuf == dsWeightsBuf && cfg_dspark_q2 && dsQ2QsBuf && B >= 2 && B <= MAX_B) {
             [enc setComputePipelineState:p_gemm_q2s32_mma128[B]];
             [enc setBuffer:dsQ2QsBuf offset:W.q4a_blk * 8 atIndex:0];
             [enc setBuffer:dsQ2DBuf  offset:W.q4a_blk * 2 atIndex:1];
@@ -1288,6 +1374,11 @@ public:
         if (W.has_q4a) {
             id<MTLBuffer> qsBuf = (wbuf == dsWeightsBuf) ? dsQ4aQsBuf : q4aQsBuf;
             id<MTLBuffer> dBuf  = (wbuf == dsWeightsBuf) ? dsQ4aDBuf  : q4aDBuf;
+            if (B > MAX_B) {
+                encodeCastF32ToF16(enc, X, x_off, b_pref_x_h, 0, B * K);
+                encodeGemmQ4ANaxHalfX(enc, wbuf, W, b_pref_x_h, 0, Y, y_off, M, K, B);
+                return;
+            }
             [enc setComputePipelineState:(B == 1 ? p_gemv_q4a_b1 : p_gemv_q4a_fc[B])];
             [enc setBuffer:qsBuf offset:W.q4a_blk * 16 atIndex:0];
             [enc setBuffer:dBuf  offset:W.q4a_blk * 2  atIndex:1];
@@ -1332,6 +1423,43 @@ public:
 
     void encodeFusedQKV(id<MTLComputeCommandEncoder> enc, const PhysLayer& L,
                         id<MTLBuffer> Xbuf, bool same_qkv, uint32_t B) {
+        if (B > MAX_B) {
+            uint32_t n_in = (same_qkv && L.is_swa) ? 1u : 3u;
+            encodeCastF32ToF16(enc, Xbuf, 0, b_pref_x_h, 0, n_in * B * D);
+            QKVPrefillParams qp{};
+            qp.w_blk[0] = L.wq.q4a_blk;    qp.m_rows[0] = H * HD;    qp.x_idx[0] = 0;
+            qp.w_blk[1] = L.wgate.q4a_blk; qp.m_rows[1] = H * HD;    qp.x_idx[1] = 0;
+            qp.w_blk[2] = L.wrel.q4a_blk;  qp.m_rows[2] = H * D_REL; qp.x_idx[2] = 0;
+            qp.w_blk[3] = L.wk.q4a_blk;    qp.m_rows[3] = HKV * HD;  qp.x_idx[3] = same_qkv ? 0 : 1;
+            qp.w_blk[4] = L.wv.q4a_blk;    qp.m_rows[4] = HKV * HD;  qp.x_idx[4] = same_qkv ? 0 : 2;
+            if (L.is_swa) {
+                qp.w_blk[5] = L.wsink.q4a_blk; qp.m_rows[5] = H; qp.x_idx[5] = 0;
+                qp.n_mats = 6;
+            } else {
+                qp.w_blk[5] = L.k_conv_proj.q4a_blk; qp.m_rows[5] = HKV * 4; qp.x_idx[5] = 1;
+                qp.w_blk[6] = L.v_conv_proj.q4a_blk; qp.m_rows[6] = HKV * 4; qp.x_idx[6] = 2;
+                qp.w_blk[7] = L.wsink.q4a_blk;       qp.m_rows[7] = H;       qp.x_idx[7] = 0;
+                qp.n_mats = 8;
+            }
+            qp.tile_start[0] = 0;
+            for (uint32_t m = 0; m < qp.n_mats; ++m) qp.tile_start[m + 1] = qp.tile_start[m] + (qp.m_rows[m] + 63) / 64;
+            qp.K = D; qp.B = B;
+            [enc setComputePipelineState:p_fused_qkv_q4a_nax];
+            [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
+            [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
+            [enc setBuffer:b_pref_x_h offset:0 atIndex:2];
+            [enc setBuffer:b_q offset:0 atIndex:3];
+            [enc setBuffer:b_gate offset:0 atIndex:4];
+            [enc setBuffer:b_r offset:0 atIndex:5];
+            [enc setBuffer:b_k offset:0 atIndex:6];
+            [enc setBuffer:b_v offset:0 atIndex:7];
+            [enc setBuffer:(L.is_swa ? b_sink : b_dyn_k) offset:0 atIndex:8];
+            [enc setBuffer:(L.is_swa ? b_dummy : b_dyn_v) offset:0 atIndex:9];
+            [enc setBuffer:(L.is_swa ? b_dummy : b_sink) offset:0 atIndex:10];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(qp.tile_start[qp.n_mats], (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            return;
+        }
         QKVFusedParams fp{};
         bool use_q2 = L.wq.has_q2 && L.wgate.has_q2 && L.wrel.has_q2 && L.wsink.has_q2 &&
                       L.wk.has_q2 && L.wv.has_q2 && (L.is_swa || (L.k_conv_proj.has_q2 && L.v_conv_proj.has_q2));
@@ -1532,25 +1660,53 @@ public:
                 o.forg_blk[i] = lp.forget[c_start + i].q4a_blk;
             }
             o.D = D; o.B = B; o.same_c = sc_val; o.sep_w = sep_w; o.eps = 1e-6f;
-            // v10: ZERO p_loop_prep! 32 TGs/ctrl + 1 weight read for ALL B tokens!
-            [enc setComputePipelineState:p_loop_dn_q4a_fc[B]];
-            [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
-            [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
-            [enc setBuffer:cur_norm_buf offset:0 atIndex:2];
-            [enc setBuffer:msg_norm_buf offset:msg_off atIndex:3];
-            [enc setBuffer:b_loop_gate offset:0 atIndex:4];
-            [enc setBytes:&o length:sizeof(o) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(32, n_c, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            // v10/v16: ZERO p_loop_prep! Metal 4 NAX for prefill (B > 8), FC GEMV for decode!
+            if (B > MAX_B) {
+                uint32_t n_cur = same_c ? 1u : n_c;
+                uint64_t msg_h_off = uint64_t(3) * B * D * sizeof(uint16_t);
+                encodeCastF32ToF16(enc, cur_norm_buf, 0, b_pref_x_h, 0, n_cur * B * D);
+                encodeCastF32ToF16(enc, msg_norm_buf, msg_off, b_pref_x_h, msg_h_off, n_c * B * D);
 
-            [enc setComputePipelineState:p_loop_ap_q4a_fc[B]];
-            [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
-            [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
-            [enc setBuffer:cur_buf offset:0 atIndex:2];
-            [enc setBuffer:msg_buf offset:msg_off atIndex:3];
-            [enc setBuffer:b_loop_gate offset:0 atIndex:4];
-            [enc setBuffer:out_buf offset:0 atIndex:5];
-            [enc setBytes:&o length:sizeof(o) atIndex:6];
-            [enc dispatchThreads:MTLSizeMake(D, n_c, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc setComputePipelineState:p_loop_dn_q4a_nax];
+                [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
+                [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
+                [enc setBuffer:b_pref_x_h offset:0 atIndex:2];
+                [enc setBuffer:b_pref_x_h offset:msg_h_off atIndex:3];
+                [enc setBuffer:b_loop_gate offset:0 atIndex:4];
+                [enc setBytes:&o length:sizeof(o) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(1, (B + 63) / 64, n_c) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                encodeCastF32ToF16(enc, b_loop_gate, 0, b_pref_x_h, 0, n_c * B * 64);
+
+                [enc setComputePipelineState:p_loop_ap_q4a_nax];
+                [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
+                [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
+                [enc setBuffer:cur_buf offset:0 atIndex:2];
+                [enc setBuffer:msg_buf offset:msg_off atIndex:3];
+                [enc setBuffer:b_pref_x_h offset:0 atIndex:4];
+                [enc setBuffer:out_buf offset:0 atIndex:5];
+                [enc setBytes:&o length:sizeof(o) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63) / 64, (B + 63) / 64, n_c) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_loop_dn_q4a_fc[B]];
+                [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
+                [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
+                [enc setBuffer:cur_norm_buf offset:0 atIndex:2];
+                [enc setBuffer:msg_norm_buf offset:msg_off atIndex:3];
+                [enc setBuffer:b_loop_gate offset:0 atIndex:4];
+                [enc setBytes:&o length:sizeof(o) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(32, n_c, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                [enc setComputePipelineState:p_loop_ap_q4a_fc[B]];
+                [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
+                [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
+                [enc setBuffer:cur_buf offset:0 atIndex:2];
+                [enc setBuffer:msg_buf offset:msg_off atIndex:3];
+                [enc setBuffer:b_loop_gate offset:0 atIndex:4];
+                [enc setBuffer:out_buf offset:0 atIndex:5];
+                [enc setBytes:&o length:sizeof(o) atIndex:6];
+                [enc dispatchThreads:MTLSizeMake(D, n_c, B) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
 
             float eps = 1e-6f;
             [enc setComputePipelineState:p_rms_multi];
@@ -1608,6 +1764,20 @@ public:
                     id<MTLBuffer> st, uint64_t st_off, id<MTLBuffer> st_his, uint64_t his_off,
                     id<MTLBuffer> out, id<MTLBuffer> res_add,
                     const ConvParams& cp, uint32_t add_res, bool save_hist) {
+        if (!save_hist && cp.B > MAX_B && cp.has_dyn == 0) {
+            [enc setComputePipelineState:p_shortconv_prefill];
+            [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:weightsBuf offset:w_off atIndex:1];
+            [enc setBuffer:st offset:st_off atIndex:2]; [enc setBuffer:out offset:0 atIndex:3];
+            [enc setBuffer:res_add offset:0 atIndex:4]; [enc setBytes:&cp length:sizeof(cp) atIndex:5];
+            [enc setBytes:&add_res length:4 atIndex:6];
+            [enc dispatchThreads:MTLSizeMake(cp.C / 4, cp.B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:p_shortconv_save];
+            [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:st offset:st_off atIndex:1];
+            [enc setBytes:&cp.C length:4 atIndex:2]; [enc setBytes:&cp.B length:4 atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(cp.C, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            return;
+        }
         if (save_hist) {
             [enc setComputePipelineState:p_conv_spec];
             [enc setBuffer:x offset:0 atIndex:0]; [enc setBuffer:weightsBuf offset:w_off atIndex:1];
@@ -1668,28 +1838,64 @@ public:
                 L.is_swa ? (1.0f / std::sqrt(5.0f)) : (1.0f / 3.0f),
                 branch_b_start
             };
-            [enc setComputePipelineState:p_mega_qkvr];
-            [enc setBuffer:b_q offset:0 atIndex:0];
-            [enc setBuffer:b_k offset:0 atIndex:1];
-            [enc setBuffer:b_v offset:0 atIndex:2];
-            [enc setBuffer:b_r offset:0 atIndex:3];
-            [enc setBuffer:weightsBuf offset:L.q_clip.offset atIndex:4];
-            [enc setBuffer:weightsBuf offset:L.r_clip.offset atIndex:5];
-            [enc setBuffer:weightsBuf offset:L.k_conv.offset atIndex:6];
-            [enc setBuffer:weightsBuf offset:L.v_conv.offset atIndex:7];
-            [enc setBuffer:b_dyn_k offset:0 atIndex:8];
-            [enc setBuffer:b_dyn_v offset:0 atIndex:9];
-            [enc setBuffer:b_conv_k_all offset:kv_st_off atIndex:10];
-            [enc setBuffer:b_conv_v_all offset:kv_st_off atIndex:11];
-            [enc setBuffer:b_conv_k_his_all offset:kv_hi_off atIndex:12];
-            [enc setBuffer:b_conv_v_his_all offset:kv_hi_off atIndex:13];
-            [enc setBuffer:k_cache[il] offset:0 atIndex:14];
-            [enc setBuffer:v_cache[il] offset:0 atIndex:15];
-            [enc setBytes:&mp length:sizeof(mp) atIndex:16];
-            [enc dispatchThreadgroups:MTLSizeMake(40, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (B > MAX_B && !save_conv_hist) {
+                [enc setComputePipelineState:p_mega_qkvr_prefill];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:b_r offset:0 atIndex:3];
+                [enc setBuffer:weightsBuf offset:L.q_clip.offset atIndex:4];
+                [enc setBuffer:weightsBuf offset:L.r_clip.offset atIndex:5];
+                [enc setBuffer:weightsBuf offset:L.k_conv.offset atIndex:6];
+                [enc setBuffer:weightsBuf offset:L.v_conv.offset atIndex:7];
+                [enc setBuffer:b_dyn_k offset:0 atIndex:8];
+                [enc setBuffer:b_dyn_v offset:0 atIndex:9];
+                [enc setBuffer:b_conv_k_all offset:kv_st_off atIndex:10];
+                [enc setBuffer:b_conv_v_all offset:kv_st_off atIndex:11];
+                [enc setBuffer:k_cache[il] offset:0 atIndex:12];
+                [enc setBuffer:v_cache[il] offset:0 atIndex:13];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:14];
+                [enc setBuffer:b_q_h offset:0 atIndex:15];
+                [enc dispatchThreadgroups:MTLSizeMake(40, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [enc setComputePipelineState:p_mega_qkvr_save];
+                [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b_v offset:0 atIndex:1];
+                [enc setBuffer:b_conv_k_all offset:kv_st_off atIndex:2]; [enc setBuffer:b_conv_v_all offset:kv_st_off atIndex:3];
+                [enc setBytes:&B length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            } else {
+                [enc setComputePipelineState:p_mega_qkvr];
+                [enc setBuffer:b_q offset:0 atIndex:0];
+                [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2];
+                [enc setBuffer:b_r offset:0 atIndex:3];
+                [enc setBuffer:weightsBuf offset:L.q_clip.offset atIndex:4];
+                [enc setBuffer:weightsBuf offset:L.r_clip.offset atIndex:5];
+                [enc setBuffer:weightsBuf offset:L.k_conv.offset atIndex:6];
+                [enc setBuffer:weightsBuf offset:L.v_conv.offset atIndex:7];
+                [enc setBuffer:b_dyn_k offset:0 atIndex:8];
+                [enc setBuffer:b_dyn_v offset:0 atIndex:9];
+                [enc setBuffer:b_conv_k_all offset:kv_st_off atIndex:10];
+                [enc setBuffer:b_conv_v_all offset:kv_st_off atIndex:11];
+                [enc setBuffer:b_conv_k_his_all offset:kv_hi_off atIndex:12];
+                [enc setBuffer:b_conv_v_his_all offset:kv_hi_off atIndex:13];
+                [enc setBuffer:k_cache[il] offset:0 atIndex:14];
+                [enc setBuffer:v_cache[il] offset:0 atIndex:15];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:16];
+                [enc dispatchThreadgroups:MTLSizeMake(40, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            }
         }
         {
-            if (cur_pos >= 64) {
+            if (B > MAX_B) {
+                PrefillAttnParams pap{cur_pos, B, L.is_swa ? 1u : 0u, SWA_WIN, L.is_swa ? swa_cap : full_ctx, REL_EXT, 1.0f / std::sqrt(float(HD))};
+                [enc setComputePipelineState:p_flash_attn_prefill];
+                [enc setBuffer:b_q_h offset:0 atIndex:0]; [enc setBuffer:k_cache[il] offset:0 atIndex:1];
+                [enc setBuffer:v_cache[il] offset:0 atIndex:2]; [enc setBuffer:b_r offset:0 atIndex:3];
+                [enc setBuffer:weightsBuf offset:L.rel_bias.offset atIndex:4]; [enc setBuffer:b_sink offset:0 atIndex:5];
+                [enc setBuffer:b_gate offset:0 atIndex:6]; [enc setBuffer:b_attn_o offset:0 atIndex:7];
+                [enc setBytes:&pap length:sizeof(pap) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(H, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            } else if (cur_pos >= 64) {
                 uint32_t ns = (cur_pos >= 256) ? 8u : 4u;
                 SplitAttnParams sp{cur_pos, L.is_swa ? 1u : 0u, SWA_WIN, L.is_swa ? swa_cap : full_ctx, REL_EXT, ns, 1.0f / std::sqrt(float(HD)), branch_b_start};
                 [enc setComputePipelineState:p_attn_split];
@@ -1754,9 +1960,10 @@ public:
             else if (pass_idx == 2 && cfg_tk_p2 > 0) tk_val = cfg_tk_p2;
             else if (cfg_top_k_core > 0) tk_val = cfg_top_k_core;
         }
-        bool use_asym = (allow_pool && B >= 2 && cfg_moe_asym > 0 && tk_val >= 2);
-        bool use_pool = (!use_asym && allow_pool && B >= 2 && cfg_moe_pool > 0);
-        bool use_v12_nvfp4 = (!use_asym && !use_pool && B >= 2 && !L.has_moe_q2 && L.ffn_gate_up_exps.type == GGML_TYPE_NVFP4);
+        bool use_prefill_moe = (B > MAX_B && L.has_nvfp4a);
+        bool use_asym = (!use_prefill_moe && allow_pool && B >= 2 && cfg_moe_asym > 0 && tk_val >= 2);
+        bool use_pool = (!use_prefill_moe && !use_asym && allow_pool && B >= 2 && cfg_moe_pool > 0);
+        bool use_v12_nvfp4 = (!use_prefill_moe && !use_asym && !use_pool && B >= 2 && !L.has_moe_q2 && L.ffn_gate_up_exps.type == GGML_TYPE_NVFP4);
         uint32_t v12_mode = (use_v12_nvfp4 && allow_pool) ? cfg_moe_v12_mode : 0u;
         uint32_t dk_eff = std::min<uint32_t>(cfg_moe_draft_k, tk_val);
         uint32_t v12_u_cap = std::min<uint32_t>(B * tk_val, 64u);
@@ -1815,10 +2022,56 @@ public:
             }
         }
 
-        // MoE: v9 Q2_LM (2.50-3.00 bpw!) or NVFP4 (4.50 bpw), Expert-Deduplicated / Asymmetric / Pooled for B >= 2!
+        // MoE: v16 Batched Prefill / v9 Q2_LM / NVFP4A / NVFP4
         {
             MoeParams mp{D, FF_EXP, L.has_moe_q2 ? L.moe_q2_dshift : (L.ffn_gate_up_scale.valid ? 1u : 0u), tk_val, 4.0f, 25.0f};
-            if (L.has_moe_nf3 && B >= 2) {
+            if (use_prefill_moe) {
+                uint32_t b_val = B, d_val = D;
+                [enc setComputePipelineState:p_moe_prefill_group];
+                [enc setBuffer:b_top_ids offset:0 atIndex:0];
+                [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBytes:&b_val length:4 atIndex:2];
+                [enc setBytes:&tk_val length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_moe_gather_x_half];
+                [enc setBuffer:b_ffn_x offset:0 atIndex:0];
+                [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBuffer:b_moe_x_pack offset:0 atIndex:2];
+                [enc setBytes:&d_val length:4 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D / 4, B * tk_val, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                uint32_t max_tiles = std::min<uint32_t>(128u + (B * tk_val) / 64u, 512u);
+                [enc setComputePipelineState:p_moe_gu_nvfp4a_prefill];
+                [enc setBuffer:L.moe_gu_a_qs offset:0 atIndex:0];
+                [enc setBuffer:L.moe_gu_a_d  offset:0 atIndex:1];
+                [enc setBuffer:(L.ffn_gate_up_scale.valid ? weightsBuf : b_dummy) offset:(L.ffn_gate_up_scale.valid ? L.ffn_gate_up_scale.offset : 0) atIndex:2];
+                [enc setBuffer:b_moe_x_pack offset:0 atIndex:3];
+                [enc setBuffer:b_moe_pgroup offset:0 atIndex:4];
+                [enc setBuffer:b_moe_h_h offset:0 atIndex:5];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((FF_EXP + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                mp.has_scale = L.ffn_down_scale.valid ? 1u : 0u;
+                [enc setComputePipelineState:p_moe_dn_nvfp4a_prefill];
+                [enc setBuffer:L.moe_dn_a_qs offset:0 atIndex:0];
+                [enc setBuffer:L.moe_dn_a_d  offset:0 atIndex:1];
+                [enc setBuffer:(L.ffn_down_scale.valid ? weightsBuf : b_dummy) offset:(L.ffn_down_scale.valid ? L.ffn_down_scale.offset : 0) atIndex:2];
+                [enc setBuffer:b_moe_h_h offset:0 atIndex:3];
+                [enc setBuffer:b_moe_pgroup offset:0 atIndex:4];
+                [enc setBuffer:b_moe_ypart offset:0 atIndex:5];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63) / 64, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_moe_red8_packed];
+                [enc setBuffer:b_moe_ypart offset:0 atIndex:0];
+                [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBuffer:b_top_w offset:0 atIndex:2];
+                [enc setBuffer:b_moe_y offset:0 atIndex:3];
+                [enc setBytes:&d_val length:4 atIndex:4];
+                [enc setBytes:&tk_val length:4 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(D / 4, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if (L.has_moe_nf3 && B >= 2) {
                 uint32_t d_val = D;
                 [enc setComputePipelineState:p_moe_gu_dedup_nf3];
                 [enc setBuffer:L.moe_gu_nf3_q2 offset:0 atIndex:0];
@@ -2173,14 +2426,57 @@ public:
                    b_conv_mlp_his_all, d_hi_off, b_cur, b_ffn_inp, cp_mlp, 1u, save_conv_hist);
     }
 
+    uint32_t effectivePrefChunk() const {
+        bool ok = (cfg_pref_chunk > MAX_B) && layers[0].has_nvfp4a && layers[0].wq.has_q4a &&
+                  !layers[0].wq.has_q2 && !layers[0].has_moe_q2 && layers[0].moe_vq_mode == 0;
+        return ok ? std::min<uint32_t>(cfg_pref_chunk, PREF_MAX_B) : MAX_B;
+    }
+
+    void encodeDsparkInject(id<MTLComputeCommandEncoder> enc, uint32_t n_commit, uint32_t pos_inject0) {
+        if (n_commit == 0 || !has_dspark) return;
+        uint32_t d_val = D, mb_val = PREF_MAX_B;
+        for (uint32_t il = 0; il < DS_LAYERS; ++il) {
+            const auto& L = ds_layers[il];
+            [enc setComputePipelineState:p_ds_mix];
+            [enc setBuffer:b_tfeats offset:0 atIndex:0];
+            [enc setBuffer:dsWeightsBuf offset:ds_fuse.offset atIndex:1];
+            [enc setBuffer:dsWeightsBuf offset:L.dflare_norm.offset atIndex:2];
+            [enc setBuffer:ds_b_ctx offset:0 atIndex:3];
+            [enc setBytes:&il length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&mb_val length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            encodeGemvBuf(enc, dsWeightsBuf, L.wk_ctx, ds_b_ctx, 0, ds_b_kctx, 0, HKV * HD, D, n_commit);
+            encodeGemvBuf(enc, dsWeightsBuf, L.wv_ctx, ds_b_ctx, 0, ds_b_vctx, 0, HKV * HD, D, n_commit);
+
+            DSparkRopeParams rp{pos_inject0, HKV, L.is_swa ? swa_cap : full_ctx, L.is_swa ? 1u : 0u, 1u, 1000000.0f};
+            [enc setComputePipelineState:p_ds_rope];
+            [enc setBuffer:ds_b_kctx offset:0 atIndex:0]; [enc setBuffer:ds_b_vctx offset:0 atIndex:1];
+            [enc setBuffer:dsWeightsBuf offset:L.k_ctx_norm.offset atIndex:2];
+            [enc setBuffer:ds_k_cache[il] offset:0 atIndex:3]; [enc setBuffer:ds_v_cache[il] offset:0 atIndex:4];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(HKV, n_commit, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        }
+        // Compute f_rnn (row_idx = 3) for the last committed position (n_commit - 1)!
+        uint32_t row3 = 3;
+        [enc setComputePipelineState:p_ds_mix];
+        [enc setBuffer:b_tfeats offset:0 atIndex:0];
+        [enc setBuffer:dsWeightsBuf offset:ds_fuse.offset atIndex:1];
+        [enc setBuffer:dsWeightsBuf offset:ds_norm.offset atIndex:2];
+        [enc setBuffer:ds_b_frnn_batch offset:0 atIndex:3];
+        [enc setBytes:&row3 length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&mb_val length:4 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        encodeCopy(enc, ds_b_frnn_batch, uint64_t(n_commit - 1) * D * sizeof(float), ds_b_frnn, 0, D);
+    }
+
     // Target forward pass (also captures GPU target features [5, 23, 41, 48] when has_dspark!)
     void forwardBatch(const int32_t* tokens, uint32_t B, int32_t* out_tokens,
                       bool compute_logits = true, bool save_conv_hist = false,
                       float* out_max_vals = nullptr, float* out_draft_logits = nullptr,
-                      uint32_t branch_b_start = 0) {
+                      uint32_t branch_b_start = 0, bool inject_dspark = false) {
         std::memcpy(b_tokens.contents, tokens, B * sizeof(int32_t));
         const uint64_t stride_bd = uint64_t(B) * D * sizeof(float);
-        const uint64_t tfeat_stride = uint64_t(MAX_B) * D * sizeof(float);
+        const uint64_t tfeat_stride = uint64_t(PREF_MAX_B) * D * sizeof(float);
 
         @autoreleasepool {
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -2241,11 +2537,41 @@ public:
                           weightsBuf, output_norm.offset, b_ffn_x, n_blocks + 1, 1, B, 1);
                 if (has_dspark) {
                     encodeCopy(enc, b_ffn_x, 0, b_tfeats, 3 * tfeat_stride, B * D);
+                    if (inject_dspark) {
+                        encodeDsparkInject(enc, B, cur_pos);
+                    }
                 }
             }
 
             if (compute_logits) {
                 uint32_t v_val = V_UNPAD, d_val = D, b_val = B, n_tgs = (V_UNPAD + 511) / 512;
+                if (B > MAX_B) {
+                    // Prefill final chunk: only need argmax for the last token (b = B - 1)!
+                    uint64_t last_x_off = uint64_t(B - 1) * D * sizeof(float);
+                    uint32_t b1 = 1;
+                    if (output_w.has_q4a) {
+                        [enc setComputePipelineState:p_lm_q4a_b1];
+                        [enc setBuffer:q4aQsBuf offset:output_w.q4a_blk * 16 atIndex:0];
+                        [enc setBuffer:q4aDBuf  offset:output_w.q4a_blk * 2  atIndex:1];
+                        [enc setBuffer:b_ffn_x offset:last_x_off atIndex:2];
+                        [enc setBuffer:b_pval offset:0 atIndex:3]; [enc setBuffer:b_pid offset:0 atIndex:4];
+                        [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&d_val length:4 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    } else {
+                        id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_q4
+                                                           : (output_w.type == GGML_TYPE_Q8_0) ? p_lm_q8 : p_lm_bf16;
+                        [enc setComputePipelineState:lm_pso];
+                        [enc setBuffer:weightsBuf offset:output_w.offset atIndex:0];
+                        [enc setBuffer:b_ffn_x offset:last_x_off atIndex:1];
+                        [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
+                        [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&b1 length:4 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
+                    [enc setComputePipelineState:p_argmax2];
+                    [enc setBuffer:b_pval offset:0 atIndex:0]; [enc setBuffer:b_pid offset:0 atIndex:1];
+                    [enc setBuffer:b_tok_out offset:0 atIndex:2]; [enc setBytes:&n_tgs length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                } else {
                 if (cfg_lm_q2 && lm_q2_qs && B >= 2) {
                     [enc setComputePipelineState:p_lm_q2s16_fc[B]];
                     [enc setBuffer:lm_q2_qs offset:0 atIndex:0];
@@ -2323,6 +2649,7 @@ public:
                         [enc dispatchThreadgroups:MTLSizeMake(B - 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                     }
                 }
+                } // end else (B <= MAX_B)
             }
 
             [enc endEncoding];
@@ -2332,7 +2659,10 @@ public:
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         cur_pos += B;
-        if (compute_logits && out_tokens) std::memcpy(out_tokens, b_tok_out.contents, B * sizeof(int32_t));
+        if (compute_logits && out_tokens) {
+            if (B > MAX_B) out_tokens[B - 1] = ((int32_t*)b_tok_out.contents)[0];
+            else std::memcpy(out_tokens, b_tok_out.contents, B * sizeof(int32_t));
+        }
         if (compute_logits && out_max_vals) std::memcpy(out_max_vals, b_max_val.contents, B * sizeof(float));
         if (compute_logits && out_draft_logits && B >= 2) std::memcpy(out_draft_logits, b_draft_val.contents, (B - 1) * sizeof(float));
     }
@@ -2379,12 +2709,13 @@ public:
             [enc setBytes:&tp length:sizeof(tp) atIndex:2];
             [enc dispatchThreads:MTLSizeMake(256, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
-        uint32_t d_val = D;
+        uint32_t d_val = D, mb_val = PREF_MAX_B;
         [enc setComputePipelineState:p_compact_tfeats];
         [enc setBuffer:b_tfeats offset:0 atIndex:0];
         [enc setBytes:&d_val length:4 atIndex:1];
         [enc setBytes:&src_b length:4 atIndex:2];
         [enc setBytes:&count length:4 atIndex:3];
+        [enc setBytes:&mb_val length:4 atIndex:4];
         [enc dispatchThreads:MTLSizeMake(D / 4, 4, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
 
@@ -2412,39 +2743,7 @@ public:
 
             // 1. Inject n_commit target features into DSpark's 3-layer KV cache + compute f_rnn
             if (n_commit > 0) {
-                uint32_t d_val = D, mb_val = MAX_B;
-                for (uint32_t il = 0; il < DS_LAYERS; ++il) {
-                    const auto& L = ds_layers[il];
-                    [enc setComputePipelineState:p_ds_mix];
-                    [enc setBuffer:b_tfeats offset:0 atIndex:0];
-                    [enc setBuffer:dsWeightsBuf offset:ds_fuse.offset atIndex:1];
-                    [enc setBuffer:dsWeightsBuf offset:L.dflare_norm.offset atIndex:2];
-                    [enc setBuffer:ds_b_ctx offset:0 atIndex:3];
-                    [enc setBytes:&il length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&mb_val length:4 atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                    encodeGemvBuf(enc, dsWeightsBuf, L.wk_ctx, ds_b_ctx, 0, ds_b_kctx, 0, HKV * HD, D, n_commit);
-                    encodeGemvBuf(enc, dsWeightsBuf, L.wv_ctx, ds_b_ctx, 0, ds_b_vctx, 0, HKV * HD, D, n_commit);
-
-                    DSparkRopeParams rp{pos_inject0, HKV, L.is_swa ? swa_cap : full_ctx, L.is_swa ? 1u : 0u, 1u, 1000000.0f};
-                    [enc setComputePipelineState:p_ds_rope];
-                    [enc setBuffer:ds_b_kctx offset:0 atIndex:0]; [enc setBuffer:ds_b_vctx offset:0 atIndex:1];
-                    [enc setBuffer:dsWeightsBuf offset:L.k_ctx_norm.offset atIndex:2];
-                    [enc setBuffer:ds_k_cache[il] offset:0 atIndex:3]; [enc setBuffer:ds_v_cache[il] offset:0 atIndex:4];
-                    [enc setBytes:&rp length:sizeof(rp) atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(HKV, n_commit, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                }
-                // Compute f_rnn (row_idx = 3) for the last committed position (n_commit - 1)!
-                uint32_t row3 = 3;
-                [enc setComputePipelineState:p_ds_mix];
-                [enc setBuffer:b_tfeats offset:0 atIndex:0];
-                [enc setBuffer:dsWeightsBuf offset:ds_fuse.offset atIndex:1];
-                [enc setBuffer:dsWeightsBuf offset:ds_norm.offset atIndex:2];
-                [enc setBuffer:ds_b_frnn_batch offset:0 atIndex:3];
-                [enc setBytes:&row3 length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&mb_val length:4 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(n_commit, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                encodeCopy(enc, ds_b_frnn_batch, uint64_t(n_commit - 1) * D * sizeof(float), ds_b_frnn, 0, D);
+                encodeDsparkInject(enc, n_commit, pos_inject0);
             }
 
             // 2. Draft draft_k tokens via 3-layer DSpark (ALWAYS block_size=8 for non-causal attention!)
@@ -3144,6 +3443,177 @@ public:
         return 0;
     }
 
+    // Exact per-component GPU profiler for Batched Prefill (B = 64 / 128 / 256)!
+    void profilePrefill(uint32_t B_test = 128, uint32_t ctx_pos = 512) {
+        auto gpuMs = [&](void (^fn)(id<MTLComputeCommandEncoder>)) -> double {
+            double tot = 0;
+            const int reps = 4;
+            for (int r = 0; r < reps; ++r) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    fn(enc);
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if (r > 0) tot += (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
+                }
+            }
+            return tot / (reps - 1);
+        };
+
+        std::vector<int32_t> toks(B_test);
+        for (uint32_t i = 0; i < B_test; ++i) toks[i] = 1000 + (i * 7919) % 150000;
+        std::vector<int32_t> outs(B_test);
+        reset();
+        forwardBatch(toks.data(), B_test, outs.data(), false, false, nullptr, nullptr, 0, has_dspark);
+        double full_ms = last_gpu_ms;
+        PrefillMoeGroup* pg = (PrefillMoeGroup*)b_moe_pgroup.contents;
+        uint32_t active_exp = 0, max_cnt = 0;
+        for (uint32_t e = 0; e < 128; ++e) {
+            if (pg->exp_cnt[e] > 0) active_exp++;
+            if (pg->exp_cnt[e] > max_cnt) max_cnt = pg->exp_cnt[e];
+        }
+
+        const auto& L = layers[6];
+        const auto& lp = loops[0];
+        uint32_t B = B_test, d_val = D, tk_val = cfg_top_k;
+        cur_pos = ctx_pos;
+
+        double t_qkv = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) encodeFusedQKV(enc, layers[i % 24], b_ctrl_out, true, B);
+        });
+        double t_wo = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) encodeGemv(enc, layers[i % 24].wo, b_attn_o, 0, b_wo, 0, D, H * HD, B);
+        });
+        double t_attn = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) {
+                bool is_swa = layers[i % 24].is_swa;
+                PrefillAttnParams pap{ctx_pos, B, is_swa ? 1u : 0u, SWA_WIN, is_swa ? swa_cap : full_ctx, REL_EXT, 1.0f / std::sqrt(float(HD))};
+                [enc setComputePipelineState:p_flash_attn_prefill];
+                [enc setBuffer:b_q_h offset:0 atIndex:0]; [enc setBuffer:k_cache[i] offset:0 atIndex:1];
+                [enc setBuffer:v_cache[i] offset:0 atIndex:2]; [enc setBuffer:b_r offset:0 atIndex:3];
+                [enc setBuffer:weightsBuf offset:layers[i % 24].rel_bias.offset atIndex:4];
+                [enc setBuffer:b_sink offset:0 atIndex:5]; [enc setBuffer:b_gate offset:0 atIndex:6];
+                [enc setBuffer:b_attn_o offset:0 atIndex:7]; [enc setBytes:&pap length:sizeof(pap) atIndex:8];
+                [enc dispatchThreadgroups:MTLSizeMake(H, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        });
+        double t_mega = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            MegaQKVRParams mp{B, ctx_pos, 1u, swa_cap, 0u, 22.6274f, 8.0f, 1e-6f, 8192.0f, 0.1f, 1.0f / std::sqrt(5.0f), 0u};
+            for (int i = 0; i < 48; ++i) {
+                uint64_t kv_st = uint64_t(i) * HKV * HD * 3 * sizeof(float);
+                [enc setComputePipelineState:p_mega_qkvr_prefill];
+                [enc setBuffer:b_q offset:0 atIndex:0]; [enc setBuffer:b_k offset:0 atIndex:1];
+                [enc setBuffer:b_v offset:0 atIndex:2]; [enc setBuffer:b_r offset:0 atIndex:3];
+                [enc setBuffer:weightsBuf offset:L.q_clip.offset atIndex:4]; [enc setBuffer:weightsBuf offset:L.r_clip.offset atIndex:5];
+                [enc setBuffer:weightsBuf offset:L.k_conv.offset atIndex:6]; [enc setBuffer:weightsBuf offset:L.v_conv.offset atIndex:7];
+                [enc setBuffer:b_dyn_k offset:0 atIndex:8]; [enc setBuffer:b_dyn_v offset:0 atIndex:9];
+                [enc setBuffer:b_conv_k_all offset:kv_st atIndex:10]; [enc setBuffer:b_conv_v_all offset:kv_st atIndex:11];
+                [enc setBuffer:k_cache[i] offset:0 atIndex:12]; [enc setBuffer:v_cache[i] offset:0 atIndex:13];
+                [enc setBytes:&mp length:sizeof(mp) atIndex:14]; [enc setBuffer:b_q_h offset:0 atIndex:15];
+                [enc dispatchThreadgroups:MTLSizeMake(40, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:p_mega_qkvr_save];
+                [enc setBuffer:b_k offset:0 atIndex:0]; [enc setBuffer:b_v offset:0 atIndex:1];
+                [enc setBuffer:b_conv_k_all offset:kv_st atIndex:2]; [enc setBuffer:b_conv_v_all offset:kv_st atIndex:3];
+                [enc setBytes:&B length:4 atIndex:4];
+                [enc dispatchThreads:MTLSizeMake(1024, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+        });
+        double t_conv = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            ConvParams cp_d{D, B, 0u, 1u, 1.0f / std::sqrt(5.0f), 0u};
+            for (int i = 0; i < 48; ++i) {
+                uint64_t d_st = uint64_t(i) * D * 3 * sizeof(float);
+                encodeConv(enc, b_wo, L.attn_post_conv.offset, b_dummy, b_conv_attn_all, d_st, b_conv_attn_his_all, 0, b_ffn_inp, b_cur, cp_d, 1, false);
+                encodeConv(enc, b_moe_y, L.ffn_post_conv.offset, b_dummy, b_conv_mlp_all, d_st, b_conv_mlp_his_all, 0, b_cur, b_ffn_inp, cp_d, 1, false);
+            }
+        });
+        double t_mix_loop = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) {
+                encodeMix(enc, b_blocks, 0, b_cur, weightsBuf, L.attn_res_query.offset, weightsBuf, L.attn_norm.offset, b_ctrl_out, 5, 1, B, 1);
+                encodeMix(enc, b_blocks, 0, b_ffn_inp, weightsBuf, L.ffn_res_query.offset, weightsBuf, L.ffn_norm.offset, b_ffn_x, 5, 1, B, 1);
+            }
+            for (int i = 0; i < 24; ++i) {
+                encodeMixDual(enc, b_bank, 0, b_bank_out, lp.msg_query, 0, b_msgs, b_msgs_norm, 2, 4, B);
+                encodeLoopCtrlMulti(enc, b_mix_out, b_mix_norm, b_msgs, b_msgs_norm, 0, lp, 0, 3, true, weightsBuf, L.attn_norm.offset, 0, b_ctrl_out, B);
+                encodeLoopCtrlMulti(enc, b_mix_out, b_mix_norm, b_msgs, b_msgs_norm, 0, lp, 3, 1, true, weightsBuf, L.ffn_norm.offset, 0, b_ffn_x, B);
+            }
+        });
+        double t_router = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            float ws = 8.0f;
+            for (int i = 0; i < 48; ++i) {
+                const auto& Li = layers[i % 24];
+                [enc setComputePipelineState:p_router1];
+                [enc setBuffer:b_ffn_x offset:0 atIndex:0]; [enc setBuffer:weightsBuf offset:Li.ffn_gate_inp.offset atIndex:1];
+                [enc setBuffer:weightsBuf offset:Li.exp_probs_b.offset atIndex:2]; [enc setBuffer:b_router_p offset:0 atIndex:3];
+                [enc setBuffer:b_router_s offset:0 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(32, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [enc setComputePipelineState:p_router_topk];
+                [enc setBuffer:b_router_p offset:0 atIndex:0]; [enc setBuffer:b_router_s offset:0 atIndex:1];
+                [enc setBuffer:b_top_ids offset:0 atIndex:2]; [enc setBuffer:b_top_w offset:0 atIndex:3];
+                [enc setBytes:&ws length:4 atIndex:4]; [enc setBytes:&tk_val length:4 atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [enc setComputePipelineState:p_moe_prefill_group];
+                [enc setBuffer:b_top_ids offset:0 atIndex:0]; [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBytes:&B length:4 atIndex:2]; [enc setBytes:&tk_val length:4 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        });
+        uint32_t max_tiles = std::min<uint32_t>(128u + (B * tk_val) / 64u, 512u);
+        double t_moe_gu = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) {
+                const auto& Li = layers[i % 24];
+                MoeParams mp{D, FF_EXP, Li.ffn_gate_up_scale.valid ? 1u : 0u, tk_val, 4.0f, 25.0f};
+                [enc setComputePipelineState:p_moe_gather_x_half];
+                [enc setBuffer:b_ffn_x offset:0 atIndex:0]; [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBuffer:b_moe_x_pack offset:0 atIndex:2]; [enc setBytes:&d_val length:4 atIndex:3];
+                [enc dispatchThreads:MTLSizeMake(D / 4, B * tk_val, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                [enc setComputePipelineState:p_moe_gu_nvfp4a_prefill];
+                [enc setBuffer:Li.moe_gu_a_qs offset:0 atIndex:0]; [enc setBuffer:Li.moe_gu_a_d offset:0 atIndex:1];
+                [enc setBuffer:(Li.ffn_gate_up_scale.valid ? weightsBuf : b_dummy) offset:(Li.ffn_gate_up_scale.valid ? Li.ffn_gate_up_scale.offset : 0) atIndex:2];
+                [enc setBuffer:b_moe_x_pack offset:0 atIndex:3]; [enc setBuffer:b_moe_pgroup offset:0 atIndex:4];
+                [enc setBuffer:b_moe_h_h offset:0 atIndex:5]; [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((FF_EXP + 31) / 32, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            }
+        });
+        double t_moe_dn = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            for (int i = 0; i < 48; ++i) {
+                const auto& Li = layers[i % 24];
+                MoeParams mp{D, FF_EXP, Li.ffn_down_scale.valid ? 1u : 0u, tk_val, 4.0f, 25.0f};
+                [enc setComputePipelineState:p_moe_dn_nvfp4a_prefill];
+                [enc setBuffer:Li.moe_dn_a_qs offset:0 atIndex:0]; [enc setBuffer:Li.moe_dn_a_d offset:0 atIndex:1];
+                [enc setBuffer:(Li.ffn_down_scale.valid ? weightsBuf : b_dummy) offset:(Li.ffn_down_scale.valid ? Li.ffn_down_scale.offset : 0) atIndex:2];
+                [enc setBuffer:b_moe_h_h offset:0 atIndex:3]; [enc setBuffer:b_moe_pgroup offset:0 atIndex:4];
+                [enc setBuffer:b_moe_ypart offset:0 atIndex:5]; [enc setBytes:&mp length:sizeof(mp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 63) / 64, max_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [enc setComputePipelineState:p_moe_red8_packed];
+                [enc setBuffer:b_moe_ypart offset:0 atIndex:0]; [enc setBuffer:b_moe_pgroup offset:0 atIndex:1];
+                [enc setBuffer:b_top_w offset:0 atIndex:2]; [enc setBuffer:b_moe_y offset:0 atIndex:3];
+                [enc setBytes:&d_val length:4 atIndex:4]; [enc setBytes:&tk_val length:4 atIndex:5];
+                [enc dispatchThreads:MTLSizeMake(D / 4, B, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+        });
+        double t_ds = gpuMs(^(id<MTLComputeCommandEncoder> enc) {
+            if (has_dspark) encodeDsparkInject(enc, B, ctx_pos);
+        });
+        double sum = t_qkv + t_wo + t_attn + t_mega + t_conv + t_mix_loop + t_router + t_moe_gu + t_moe_dn + t_ds;
+        printf("\n=== PREFILL GPU PROFILE (B=%u, ctx_pos=%u, active_exp=%u/128, max_cnt=%u) ===\n", B, ctx_pos, active_exp, max_cnt);
+        printf("  48x QKV GEMM:        %6.2f ms (%4.1f%%)\n", t_qkv, 100.0*t_qkv/sum);
+        printf("  48x Wo GEMM:         %6.2f ms (%4.1f%%)\n", t_wo, 100.0*t_wo/sum);
+        printf("  48x Attn (ctx=%4u): %6.2f ms (%4.1f%%)\n", ctx_pos, t_attn, 100.0*t_attn/sum);
+        printf("  48x MegaQKVR:        %6.2f ms (%4.1f%%)\n", t_mega, 100.0*t_mega/sum);
+        printf("  96x ShortConv:       %6.2f ms (%4.1f%%)\n", t_conv, 100.0*t_conv/sum);
+        printf("  48x Mix+24xLoop:     %6.2f ms (%4.1f%%)\n", t_mix_loop, 100.0*t_mix_loop/sum);
+        printf("  48x Router+Group:    %6.2f ms (%4.1f%%)\n", t_router, 100.0*t_router/sum);
+        printf("  48x MoE Gate+Up:     %6.2f ms (%4.1f%%)  (%.1f GB/s eff)\n", t_moe_gu, 100.0*t_moe_gu/sum, (48.0 * active_exp * 2.0 * FF_EXP * D * 36.0 / 64.0) / (t_moe_gu * 1e6));
+        printf("  48x MoE Down+Red8:   %6.2f ms (%4.1f%%)  (%.1f GB/s eff)\n", t_moe_dn, 100.0*t_moe_dn/sum, (48.0 * active_exp * 1.0 * FF_EXP * D * 36.0 / 64.0) / (t_moe_dn * 1e6));
+        printf("   1x DSpark Inject:   %6.2f ms (%4.1f%%)\n", t_ds, 100.0*t_ds/sum);
+        printf("  SUM:                 %6.2f ms (%.1f tok/s) | real 1st-chunk forwardBatch: %.2f ms (%.1f tok/s)\n",
+               sum, B / (sum / 1000.0), full_ms, B / (full_ms / 1000.0));
+    }
+
     struct GenStats {
         double prefill_ms = 0.0;
         double decode_ms = 0.0;
@@ -3298,21 +3768,16 @@ public:
             }
         }
 
-        const int pref_chunk = 8;
+        const int pref_chunk = (int)effectivePrefChunk();
         if (!exact_prompt_hit) {
+            int32_t outs[PREF_MAX_B];
             for (int i = start_pos; i < n_prompt; ) {
-                int max_step = n_prompt - i;
-                if (sys_snap_pos > i && sys_snap_pos - i < pref_chunk) {
-                    max_step = sys_snap_pos - i;
-                }
-                uint32_t chunk = (uint32_t)std::min<int>(pref_chunk, max_step);
+                int target_end = (sys_snap_pos > i) ? sys_snap_pos : n_prompt;
+                int rem = target_end - i;
+                int n_ch = (rem + pref_chunk - 1) / pref_chunk;
+                uint32_t chunk = (uint32_t)((rem + n_ch - 1) / n_ch);
                 bool last = (i + (int)chunk == n_prompt);
-                int32_t outs[16];
-                uint32_t pos0 = cur_pos;
-                forwardBatch(prompt_tokens + i, chunk, outs, last, false);
-                if (use_ds) {
-                    dsparkInjectAndDraft(chunk, pos0, 0, 0, 0, nullptr);
-                }
+                forwardBatch(prompt_tokens + i, chunk, outs, last, false, nullptr, nullptr, 0, use_ds);
                 if (last) next_tok = outs[chunk - 1];
                 i += (int)chunk;
                 if (cfg_prefix_cache && sys_snap_pos > 0 && i == sys_snap_pos) {
@@ -3647,9 +4112,9 @@ int main(int argc, char** argv) {
     std::vector<int32_t> prompt_tokens = {100887,150202,149878,152202,157242,152221,13};
     int n_gen = 256;
     uint32_t n_draft = 4, top_k = 8, top_k_core = 0, n_passes = 3, moe_q2 = 0, attn_q2 = 0, moe_pool = 0;
-    uint32_t moe_v12_mode = 0, moe_draft_k = 4, tree_b_k = 2, moe_vq = 0;
+    uint32_t moe_v12_mode = 0, moe_draft_k = 4, tree_b_k = 2, moe_vq = 0, pref_chunk_arg = 640;
     float adaptive_tau = 0.0f, accept_delta = 0.0f, tree_thresh = 0.0f, moe_mass = 0.85f, chain_thresh = 0.0f;
-    bool do_profile = false, dspark_q2 = false, dspark_lm_q2 = false, use_nvfp4a = false;
+    bool do_profile = false, do_profile_prefill = false, dspark_q2 = false, dspark_lm_q2 = false, use_nvfp4a = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
@@ -3672,8 +4137,10 @@ int main(int argc, char** argv) {
         else if (a == "--dspark-q2") dspark_q2 = true;
         else if (a == "--dspark-lm-q2") dspark_lm_q2 = true;
         else if (a == "--nvfp4a") use_nvfp4a = true;
+        else if (a == "--pref-chunk" && i + 1 < argc) pref_chunk_arg = std::stoi(argv[++i]);
         else if (a == "--gen" && i + 1 < argc) n_gen = std::stoi(argv[++i]);
         else if (a == "--profile") do_profile = true;
+        else if (a == "--profile-prefill") do_profile_prefill = true;
         else if (a == "--tokens" && i + 1 < argc) {
             prompt_tokens.clear(); std::stringstream ss(argv[++i]); std::string item;
             while (std::getline(ss, item, ',')) if (!item.empty()) prompt_tokens.push_back(std::stoi(item));
@@ -3685,7 +4152,7 @@ int main(int argc, char** argv) {
         eng.cfg_top_k = top_k; eng.cfg_top_k_core = top_k_core; eng.cfg_n_passes = n_passes; eng.cfg_n_draft = n_draft; eng.cfg_tau = adaptive_tau; eng.cfg_accept_delta = accept_delta; eng.cfg_moe_pool = moe_pool;
         eng.cfg_moe_v12_mode = moe_v12_mode; eng.cfg_moe_draft_k = moe_draft_k; eng.cfg_moe_mass_thresh = moe_mass;
         eng.cfg_tree_thresh = tree_thresh; eng.cfg_tree_b_k = tree_b_k; eng.cfg_chain_thresh = chain_thresh;
-        eng.cfg_dspark_q2 = dspark_q2; eng.cfg_dspark_lm_q2 = dspark_lm_q2;
+        eng.cfg_dspark_q2 = dspark_q2; eng.cfg_dspark_lm_q2 = dspark_lm_q2; eng.cfg_pref_chunk = pref_chunk_arg;
         if (moe_q2 > 0) eng.quantizeMoEQ2(moe_q2);
         if (moe_vq > 0) eng.quantizeMoEVQ(moe_vq);
         if (attn_q2 > 0) eng.quantizeAttnQ2(attn_q2);
@@ -3693,6 +4160,13 @@ int main(int argc, char** argv) {
         if (do_profile) {
             eng.reset(); eng.profileBreakdown(1, n_draft);
             eng.reset(); eng.profileBreakdown(n_draft + 1, n_draft);
+            return 0;
+        }
+        if (do_profile_prefill) {
+            eng.profilePrefill(256, 512);
+            eng.profilePrefill(512, 512);
+            eng.profilePrefill(640, 512);
+            eng.profilePrefill(512, 2048);
             return 0;
         }
 
@@ -3712,22 +4186,16 @@ int main(int argc, char** argv) {
         eng.reset();
         auto tp0 = std::chrono::high_resolution_clock::now();
         int32_t next_tok = 0;
-        const size_t pref_chunk = 8;
+        const size_t pref_chunk = eng.effectivePrefChunk();
+        int32_t outs[InklingMetal4Engine::PREF_MAX_B];
         for (size_t i = 0; i < prompt_tokens.size(); ) {
-            uint32_t chunk = (uint32_t)std::min<size_t>(pref_chunk, prompt_tokens.size() - i);
+            size_t rem = prompt_tokens.size() - i;
+            size_t n_ch = (rem + pref_chunk - 1) / pref_chunk;
+            uint32_t chunk = (uint32_t)((rem + n_ch - 1) / n_ch);
             bool last = (i + chunk == prompt_tokens.size());
-            int32_t outs[16];
-            uint32_t pos0 = eng.cur_pos;
-            eng.forwardBatch(prompt_tokens.data() + i, chunk, outs, last, false);
-            if (eng.has_dspark && !last) {
-                eng.dsparkInjectAndDraft(chunk, pos0, 0, 0, 0, nullptr);
-            }
+            eng.forwardBatch(prompt_tokens.data() + i, chunk, outs, last, false, nullptr, nullptr, 0, eng.has_dspark);
             if (last) {
                 next_tok = outs[chunk - 1];
-                if (eng.has_dspark) {
-                    // Inject final prompt chunk right before decode loop!
-                    eng.dsparkInjectAndDraft(chunk, pos0, 0, 0, 0, nullptr);
-                }
             }
             i += chunk;
         }
