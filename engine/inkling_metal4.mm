@@ -171,11 +171,11 @@ public:
     id<MTLComputePipelineState> p_rollback_conv;
     id<MTLComputePipelineState> p_qkv_b1_bf16, p_qkv_b1_q8, p_qkv_b1_q4, p_qkv_b1_q4a;
     id<MTLComputePipelineState> p_qkv_fc_bf16[9], p_qkv_fc_q8[9], p_qkv_fc_q4[9], p_qkv_fc_q4a[17];
-    id<MTLComputePipelineState> p_gemv_fc_bf16[9], p_gemv_fc_q8[9], p_gemv_fc_q4[9], p_gemv_q4a_fc[17], p_gemv_q4a_mma[9];
+    id<MTLComputePipelineState> p_gemv_fc_bf16[9], p_gemv_fc_q8[9], p_gemv_fc_q4[9], p_gemv_q4a_fc[17];
     id<MTLComputePipelineState> p_gemv_bf16_b1, p_gemv_q8_b1, p_gemv_q4_b1, p_gemv_q4a_b1;
     id<MTLComputePipelineState> p_conv, p_conv_spec, p_qkvr, p_mega_qkvr, p_attn, p_attn_split, p_attn_red;
-    id<MTLComputePipelineState> p_router1, p_router1_fc[9], p_router_topk, p_router_pool_topk, p_router_asym_topk, p_router_v12;
-    id<MTLComputePipelineState> p_loop_ap_rms_q4a, p_add_rms_multi;
+    id<MTLComputePipelineState> p_router1, p_router_topk, p_router_pool_topk, p_router_asym_topk, p_router_v12;
+    id<MTLComputePipelineState> p_add_rms_multi;
     id<MTLComputePipelineState> p_moe_gu_nvfp4, p_moe_dn_nvfp4, p_moe_dn_par_nvfp4, p_moe_gu_bf16, p_moe_dn_bf16;
     id<MTLComputePipelineState> p_moe_uniq, p_moe_gu_dedup_nvfp4, p_moe_dn_dedup_nvfp4, p_moe_gu_dedup_nvfp4_v12, p_moe_dn_dedup_nvfp4_v12, p_moe_red8, p_moe_red8_masked;
     id<MTLComputePipelineState> p_q_nvfp4_nf3, p_moe_gu_nf3_b1, p_moe_dn_par_nf3_b1, p_moe_gu_dedup_nf3, p_moe_dn_dedup_nf3;
@@ -383,7 +383,6 @@ public:
             p_gemv_fc_q8[b]   = makePSOFC(lib, @"k_gemv_q8_0_fc", b);
             p_gemv_fc_q4[b]   = makePSOFC(lib, @"k_gemv_q4_0_fc", b);
             p_gemv_q4a_fc[b]  = makePSOFC(lib, @"k_gemv_q4a_smemX256", b);
-            p_gemv_q4a_mma[b] = makePSOFC(lib, @"k_gemm_q4a_mma4sg", b);
             p_gemv_fc_bf16[b] = makePSOFC(lib, @"k_gemv_bf16_fc", b);
             p_qkv_fc_q8[b]    = makePSOFC(lib, @"k_fused_qkv_batch_q8", b);
             p_qkv_fc_q4[b]    = makePSOFC(lib, @"k_fused_qkv_batch_q4", b);
@@ -628,7 +627,7 @@ public:
         }
 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        printf("InklingMetal4 v8 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s)\n",
+        printf("InklingMetal4 v15.6 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s)\n",
                ms, gguf.file_size / 1e9, q4aQsBuf ? "ON" : "OFF", has_dspark ? "ON (28.8MB SLC folded Markov)" : "OFF");
     }
 

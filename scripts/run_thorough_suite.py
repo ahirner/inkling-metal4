@@ -124,6 +124,44 @@ PROFILES = {
             "--moe-q2", "0", "--accept-delta", "1.5", "--ngram",
         ],
     },
+    "m4_v156_default": {
+        "kind": "metal4",
+        "out": "results/eval_v2_m4_v156_nvfp4a_dk2_optk_q2.json",
+        "args": [
+            "--model", str(MODELS / "inkling-surg-q4_0-outq4_0.gguf"),
+            "--dspark", str(MODELS / "dspark-surg-q4.gguf"),
+            "--ctx", "262144", "--nvfp4a", "--top-k", "8",
+            "--moe-v12-mode", "1", "--moe-draft-k", "2",
+            "--n-draft", "7", "--tau", "-1",
+            "--tree-thresh", "1.5", "--tree-b-k", "1",
+            "--dspark-lm-q2", "1", "--accept-delta", "0.0", "--ngram",
+        ],
+    },
+    "m4_v145_default": {
+        "kind": "metal4",
+        "out": "results/eval_v2_m4_v14_safe8_3_nd4_tree_d0.json",
+        "args": [
+            "--model", str(MODELS / "inkling-surg-q4_0-outq4_0.gguf"),
+            "--dspark", str(MODELS / "dspark-surg-q4.gguf"),
+            "--ctx", "262144", "--nvfp4a", "--top-k", "8",
+            "--moe-v12-mode", "1", "--moe-draft-k", "3",
+            "--n-draft", "4", "--tree-thresh", "1.5", "--tree-b-k", "1",
+            "--accept-delta", "0.0", "--ngram",
+        ],
+    },
+    "m4_v156_vq6_s16": {
+        "kind": "metal4",
+        "out": "results/eval_v2_m4_v156_vq6_s16_dk2_optk.json",
+        "args": [
+            "--model", str(MODELS / "inkling-surg-q4_0-outq4_0.gguf"),
+            "--dspark", str(MODELS / "dspark-surg-q4.gguf"),
+            "--ctx", "262144", "--nvfp4a", "--moe-vq", "6", "--top-k", "8",
+            "--moe-v12-mode", "1", "--moe-draft-k", "2",
+            "--n-draft", "7", "--tau", "-1",
+            "--tree-thresh", "1.5", "--tree-b-k", "1",
+            "--accept-delta", "0.0", "--ngram",
+        ],
+    },
     "m4_q4_q2s16_top4_ds5_d0": {
         "kind": "metal4",
         "out": "results/eval_v2_m4_q4_q2s16_top4_ds5_d0.json",
@@ -146,7 +184,7 @@ def run_profile(name: str):
     proc = None
     try:
         if cfg["kind"] == "local-model":
-            subprocess.run(["local-model", "use", "inkling"], check=True)
+            subprocess.run(["local-model", "use", "inkling-llama"], check=True)
         else:
             subprocess.run(["local-model", "stop"], check=False)
             cmd = [sys.executable, str(ROOT / "scripts/metal4_server.py"), "--port", "8002", *cfg["args"]]

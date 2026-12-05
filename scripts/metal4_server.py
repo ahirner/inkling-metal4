@@ -330,12 +330,18 @@ class Metal4Runtime:
                  nvfp4a: bool = False, moe_vq: int = 0, chain_thresh: float = 0.0):
         self.lock = threading.Lock()
         self.max_ctx = max_ctx
-        self.tok_lib = ctypes.CDLL(str(ROOT / "build/libtok_bridge.dylib"))
+        tok_path = ROOT / "build/libtok_bridge.dylib"
+        eng_path = ROOT / "build/libinkling_metal4.dylib"
+        if not eng_path.is_file():
+            raise FileNotFoundError(f"Missing {eng_path}. Build the native engine first with: make")
+        if not tok_path.is_file():
+            raise FileNotFoundError(f"Missing {tok_path}. Build the tokenizer bridge with: make tok-bridge LLAMA_DIR=/path/to/llama.cpp")
+        self.tok_lib = ctypes.CDLL(str(tok_path))
         self.tok_lib.tok_open.restype = ctypes.c_void_p
         self.tok_lib.tok_encode.restype = ctypes.c_int32
         self.tok_lib.tok_piece.restype = ctypes.c_int32
 
-        self.eng_lib = ctypes.CDLL(str(ROOT / "build/libinkling_metal4.dylib"))
+        self.eng_lib = ctypes.CDLL(str(eng_path))
         self.eng_lib.inkling_create.restype = ctypes.c_void_p
         self.eng_lib.inkling_generate.restype = ctypes.c_int
 
@@ -890,10 +896,10 @@ def main():
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
     print(
-        f"InklingMetal4 server ready on http://{args.host}:{args.port}/v1 "
-        f"(ctx={args.ctx}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "
-        f"tree={args.tree_thresh}/{args.tree_b_k}, delta={args.accept_delta}, conf={args.conf_boost}, "
-        f"n_draft={args.n_draft}, ngram={args.ngram})",
+        f"InklingMetal4 v15.6 server ready on http://{args.host}:{args.port}/v1 "
+        f"(ctx={args.ctx}, nvfp4a={args.nvfp4a}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "
+        f"n_draft={args.n_draft}, tau={args.tau}, tree={args.tree_thresh}/{args.tree_b_k}, "
+        f"ds_lm_q2={args.dspark_lm_q2}, moe_vq={args.moe_vq}, ngram={args.ngram})",
         flush=True,
     )
     try:

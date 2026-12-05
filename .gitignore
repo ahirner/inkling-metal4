@@ -8,4 +8,7 @@ build/
 __pycache__/
 *.pyc
 .DS_Store
-logs/*.log
+logs/
+*.swp
+.vscode/
+.idea/

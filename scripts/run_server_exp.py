@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-INKLING_DIR = Path.home() / "local-models/inkling-2-mini"
+INKLING_DIR = Path(os.environ.get("INKLING_LLAMA_DIR", str(Path.home() / "local-models/inkling-2-mini")))
 DEFAULT_SERVER = INKLING_DIR / "llama.cpp/llama-server"
 DEFAULT_MODEL = INKLING_DIR / "gguf/Inkling-2-Mini-UD-Q8_K_XL.gguf"
 DEFAULT_DRAFT = INKLING_DIR / "gguf/dspark-Inkling-2-Mini-Q8_0.gguf"
