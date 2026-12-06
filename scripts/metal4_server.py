@@ -7,13 +7,17 @@ Supports:
   - POST /v1/responses        (streaming & non-streaming, OpenAI Responses API for Codex/downstream clients)
 """
 import argparse
+import base64
 import ctypes
+import hashlib
 import json
 import queue
 import sys
 import threading
 import time
+import urllib.request
 import uuid
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -31,6 +35,7 @@ TOK_CONTENT_THINK = 200008
 TOK_END_MSG = 200010
 TOK_CONTENT_XML = 200024
 TOK_INVOKE_TOOL_JSON = 200049
+TOK_IMAGE_PAD = 200054
 TOK_INVOKE_TOOL_TEXT = 200057
 
 EFFORT_MAP = {
@@ -84,9 +89,52 @@ def _format_effort(effort) -> str:
     return f"<|message_system|><|content_text|>Thinking effort level: {eff_s}<|end_message|>"
 
 
-def format_inkling_prompt(messages: list, effort=None, tools=None) -> str:
-    """Faithfully matches Inkling-2-Mini's GGUF Jinja chat_template."""
+def _extract_image_source(part: dict) -> str:
+    """Extract URL, data URI, or file path from OpenAI chat/responses image part."""
+    img = part.get("image_url")
+    if isinstance(img, dict):
+        url = img.get("url") or img.get("path") or ""
+        if url:
+            return url
+    elif isinstance(img, str) and img:
+        return img
+    for k in ("url", "image", "data", "path"):
+        v = part.get(k)
+        if isinstance(v, str) and v:
+            return v
+    raise ValueError("Image content part missing image_url / url")
+
+
+def _load_image_bytes(src: str) -> bytes:
+    if src.startswith("data:"):
+        comma = src.find(",")
+        if comma < 0:
+            raise ValueError("Malformed data URI for image")
+        header, payload = src[:comma], src[comma + 1 :]
+        if ";base64" in header.lower():
+            return base64.b64decode(payload)
+        return payload.encode("utf-8")
+    if src.startswith("file://"):
+        return Path(src[7:]).read_bytes()
+    if src.startswith("http://") or src.startswith("https://"):
+        req = urllib.request.Request(src, headers={"User-Agent": "InklingMetal4/17.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read()
+    p = Path(src)
+    if p.is_file():
+        return p.read_bytes()
+    return base64.b64decode(src)
+
+
+def format_inkling_segments(messages: list, effort=None, tools=None, allow_images: bool = False) -> list:
+    """Faithfully matches Inkling-2-Mini's GGUF Jinja chat_template, preserving image positions."""
+    segs = []
     out = []
+
+    def flush():
+        if out:
+            segs.append(("text", "".join(out)))
+            out.clear()
 
     if tools:
         specs = []
@@ -143,7 +191,15 @@ def format_inkling_prompt(messages: list, effort=None, tools=None) -> str:
                     if ptype in ("text", "input_text", "output_text"):
                         out.append(f"{header}<|content_text|>{part.get('text', '')}<|end_message|>")
                     elif ptype in ("image", "input_image", "image_url"):
-                        raise ValueError("Image inputs are not supported by the text-only Metal 4 backend; use `inkling-llama` for vision.")
+                        if not allow_images:
+                            raise ValueError("Image inputs require --mmproj to be loaded on the Metal 4 server.")
+                        if role not in ("user", "tool"):
+                            raise ValueError("Image content is only supported for user and tool messages")
+                        img_src = _extract_image_source(part)
+                        out.append(f"{header}<|content_image|>")
+                        flush()
+                        segs.append(("image", img_src))
+                        out.append("<|end_message|>")
                     else:
                         raise ValueError(f"Unsupported content part type: {ptype}")
         elif content is None and not (role == "assistant" and (tool_calls or rc)):
@@ -178,7 +234,13 @@ def format_inkling_prompt(messages: list, effort=None, tools=None) -> str:
     if _parse_effort_num(effort) == 0.0 and not tools:
         # Force immediate visible answer when thinking is explicitly disabled (reasoning_effort="none").
         out.append("<|message_model|><|content_text|>")
-    return "".join(out)
+    flush()
+    return segs
+
+
+def format_inkling_prompt(messages: list, effort=None, tools=None) -> str:
+    segs = format_inkling_segments(messages, effort=effort, tools=tools, allow_images=False)
+    return "".join(s for k, s in segs if k == "text")
 
 
 def _parse_tool_payload(raw_text: str, header_hint: str = "") -> dict:
@@ -327,9 +389,12 @@ class Metal4Runtime:
                  dspark_lm_q2: int = 0, lm_q2: int = 0, conf_boost: float = 0.0,
                  moe_v12_mode: int = 0, moe_draft_k: int = 4, moe_mass: float = 0.85,
                  tree_thresh: float = 0.0, tree_b_k: int = 2, dspark_q2: int = 0,
-                 nvfp4a: bool = False, moe_vq: int = 0, chain_thresh: float = 0.0):
+                 nvfp4a: bool = False, moe_vq: int = 0, chain_thresh: float = 0.0,
+                 mmproj_path: str = ""):
         self.lock = threading.Lock()
         self.max_ctx = max_ctx
+        self.has_vision = False
+        self.img_embed_cache: OrderedDict = OrderedDict()
         tok_path = ROOT / "build/libtok_bridge.dylib"
         eng_path = ROOT / "build/libinkling_metal4.dylib"
         if not eng_path.is_file():
@@ -344,6 +409,9 @@ class Metal4Runtime:
         self.eng_lib = ctypes.CDLL(str(eng_path))
         self.eng_lib.inkling_create.restype = ctypes.c_void_p
         self.eng_lib.inkling_generate.restype = ctypes.c_int
+        self.eng_lib.inkling_load_vision.restype = ctypes.c_int
+        self.eng_lib.inkling_encode_image_bytes.restype = ctypes.c_int
+        self.eng_lib.inkling_generate_multimodal.restype = ctypes.c_int
 
         self.tok_h = ctypes.c_void_p(self.tok_lib.tok_open(model_path.encode()))
         if not self.tok_h.value:
@@ -412,7 +480,113 @@ class Metal4Runtime:
             self.eng_lib.inkling_set_chain(self.eng_h, ctypes.c_float(chain_thresh))
         if nvfp4a:
             self.eng_lib.inkling_set_nvfp4a(self.eng_h, ctypes.c_int(1))
+        if mmproj_path:
+            rc_v = self.eng_lib.inkling_load_vision(self.eng_h, mmproj_path.encode())
+            if rc_v != 0:
+                raise RuntimeError(f"Failed to load vision mmproj from {mmproj_path}")
+            self.has_vision = True
         self.piece_buf = ctypes.create_string_buffer(256)
+
+    def encode_image_cached(self, img_bytes: bytes) -> tuple[int, bytes, int, float]:
+        """Encode image bytes on Metal 4 NAX ViT (cached by content hash for instant multi-turn hits).
+        Must be called while holding self.lock.
+        Returns: (n_toks, raw_f32_bytes, hash64, vis_ms)
+        """
+        digest = hashlib.blake2b(img_bytes, digest_size=8).digest()
+        h64 = int.from_bytes(digest, "little")
+        cached = self.img_embed_cache.get(h64)
+        if cached is not None:
+            self.img_embed_cache.move_to_end(h64)
+            n_toks, raw_bytes = cached
+            return n_toks, raw_bytes, h64, 0.0
+        n_toks = ctypes.c_uint32(0)
+        mh = ctypes.c_uint32(0)
+        mw = ctypes.c_uint32(0)
+        vis_ms = ctypes.c_double(0.0)
+        rc = self.eng_lib.inkling_encode_image_bytes(
+            self.eng_h, img_bytes, ctypes.c_int(len(img_bytes)),
+            ctypes.byref(n_toks), ctypes.byref(mh), ctypes.byref(mw), ctypes.byref(vis_ms),
+        )
+        if rc != 0:
+            raise ValueError(f"Failed to decode/encode image (rc={rc})")
+        nt = int(n_toks.value)
+        fbuf = (ctypes.c_float * (nt * 2304))()
+        self.eng_lib.inkling_copy_last_image_embeds(self.eng_h, fbuf)
+        raw_bytes = bytes(fbuf)
+        self.img_embed_cache[h64] = (nt, raw_bytes)
+        if len(self.img_embed_cache) > 16:
+            self.img_embed_cache.popitem(last=False)
+        return nt, raw_bytes, h64, float(vis_ms.value)
+
+    def prepare_and_generate(self, segments: list, max_tokens: int, cache_prompt: bool,
+                             on_tok, stats: InklingGenStats) -> tuple[int, float]:
+        """Prepare text or multimodal prompt and run engine generation under self.lock.
+        Returns (rc, total_vision_ms). Raises ValueError on bad image or context overflow.
+        """
+        has_img = any(k == "image" for k, _ in segments)
+        if not has_img:
+            prompt_ids = self.encode("".join(s for _, s in segments))
+            if len(prompt_ids) + 8 >= self.max_ctx:
+                raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
+            p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
+            with self.lock:
+                self.eng_lib.inkling_set_cache(self.eng_h, ctypes.c_int(1 if cache_prompt else 0))
+                rc = self.eng_lib.inkling_generate(
+                    self.eng_h, p_arr, len(prompt_ids), max_tokens,
+                    TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
+                )
+            return rc, 0.0
+
+        # Fetch image bytes outside engine lock (network/base64/disk I/O)
+        fetched = []
+        for k, v in segments:
+            if k == "image":
+                fetched.append(("image", _load_image_bytes(v)))
+            else:
+                fetched.append(("text", v))
+
+        prompt_ids = []
+        cache_keys = []
+        slot_map = []
+        embed_chunks = []
+        total_img_toks = 0
+        total_vis_ms = 0.0
+
+        with self.lock:
+            for k, v in fetched:
+                if k == "text":
+                    ids = self.encode(v)
+                    prompt_ids.extend(ids)
+                    cache_keys.extend(ids)
+                    slot_map.extend([-1] * len(ids))
+                else:
+                    nt, raw_bytes, h64, vms = self.encode_image_cached(v)
+                    total_vis_ms += vms
+                    base_slot = total_img_toks
+                    total_img_toks += nt
+                    embed_chunks.append(raw_bytes)
+                    prompt_ids.extend([TOK_IMAGE_PAD] * nt)
+                    cache_keys.extend([0x40000000 | ((h64 + j) & 0x3FFFFFFF) for j in range(nt)])
+                    slot_map.extend(range(base_slot, base_slot + nt))
+
+            if len(prompt_ids) + 8 >= self.max_ctx:
+                raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
+
+            p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
+            k_arr = (ctypes.c_int32 * len(cache_keys))(*cache_keys)
+            s_arr = (ctypes.c_int32 * len(slot_map))(*slot_map)
+            all_emb = b"".join(embed_chunks)
+            e_buf = (ctypes.c_char * len(all_emb)).from_buffer_copy(all_emb)
+
+            self.eng_lib.inkling_set_cache(self.eng_h, ctypes.c_int(1 if cache_prompt else 0))
+            rc = self.eng_lib.inkling_generate_multimodal(
+                self.eng_h, p_arr, k_arr, s_arr,
+                ctypes.cast(e_buf, ctypes.POINTER(ctypes.c_float)), ctypes.c_int(total_img_toks),
+                ctypes.c_int(len(prompt_ids)), ctypes.c_int(max_tokens),
+                ctypes.c_int32(TOK_EOS), ctypes.c_int32(TOK_EOT),
+                on_tok, None, ctypes.byref(stats),
+            )
+        return rc, total_vis_ms
 
     def encode(self, text: str) -> list[int]:
         b = text.encode("utf-8")
@@ -521,7 +695,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     }],
                 })
             elif self.path.startswith("/health"):
-                self._send_json(200, {"status": "ok", "model": alias, "ctx": rt.max_ctx})
+                self._send_json(200, {"status": "ok", "model": alias, "ctx": rt.max_ctx, "vision": rt.has_vision})
             else:
                 self._send_json(404, {"error": {"message": "not found"}})
 
@@ -551,19 +725,15 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 stop = [stop]
 
             try:
-                prompt_str = format_inkling_prompt(messages, effort=effort, tools=tools)
+                segments = format_inkling_segments(messages, effort=effort, tools=tools, allow_images=rt.has_vision)
             except ValueError as exc:
                 self._send_json(400, {"error": {"message": str(exc)}})
                 return
 
-            prompt_ids = rt.encode(prompt_str)
-            if len(prompt_ids) + 8 >= rt.max_ctx:
-                self._send_json(400, {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_ctx {rt.max_ctx}"}})
-                return
-            p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
             stats = InklingGenStats()
             cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
             created = int(time.time())
+            cache_prompt = bool(req.get("cache_prompt", True))
 
             if stream:
                 self.send_response(200)
@@ -622,12 +792,15 @@ def make_handler(rt: Metal4Runtime, alias: str):
                         tok_q.put(toks[i])
                     return 0
 
-                with rt.lock:
-                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
-                    rc = rt.eng_lib.inkling_generate(
-                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
-                    )
+                try:
+                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                except ValueError as exc:
+                    tok_q.put(None)
+                    wt.join()
+                    write_sse({"error": {"message": str(exc)}})
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
                 tok_q.put(None)
                 wt.join()
 
@@ -639,6 +812,8 @@ def make_handler(rt: Metal4Runtime, alias: str):
 
                 emit_events(parser.finish_flush())
                 timings = _make_timings(stats)
+                if vis_ms > 0.0:
+                    timings["vision_ms"] = round(vis_ms, 2)
                 write_sse({
                     "id": cmpl_id,
                     "object": "chat.completion.chunk",
@@ -670,12 +845,11 @@ def make_handler(rt: Metal4Runtime, alias: str):
                             return 1
                     return 0
 
-                with rt.lock:
-                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
-                    rc = rt.eng_lib.inkling_generate(
-                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
-                    )
+                try:
+                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                except ValueError as exc:
+                    self._send_json(400, {"error": {"message": str(exc)}})
+                    return
                 if rc != 0:
                     self._send_json(500, {"error": {"message": "Engine generation error"}})
                     return
@@ -692,6 +866,9 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 if parser.tool_calls:
                     msg["tool_calls"] = parser.tool_calls
 
+                timings = _make_timings(stats)
+                if vis_ms > 0.0:
+                    timings["vision_ms"] = round(vis_ms, 2)
                 self._send_json(200, {
                     "id": cmpl_id,
                     "object": "chat.completion",
@@ -703,7 +880,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                         "completion_tokens": stats.generated_tokens,
                         "total_tokens": stats.prompt_tokens + stats.generated_tokens,
                     },
-                    "timings": _make_timings(stats),
+                    "timings": timings,
                 })
 
         def _handle_responses(self, req: dict):
@@ -711,20 +888,16 @@ def make_handler(rt: Metal4Runtime, alias: str):
             max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 4096)
             stream = bool(req.get("stream", False))
             try:
-                prompt_str = format_inkling_prompt(messages, effort=effort, tools=tools)
+                segments = format_inkling_segments(messages, effort=effort, tools=tools, allow_images=rt.has_vision)
             except ValueError as exc:
                 self._send_json(400, {"error": {"message": str(exc)}})
                 return
 
-            prompt_ids = rt.encode(prompt_str)
-            if len(prompt_ids) + 8 >= rt.max_ctx:
-                self._send_json(400, {"error": {"message": f"Prompt length {len(prompt_ids)} exceeds max_ctx {rt.max_ctx}"}})
-                return
-            p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
             stats = InklingGenStats()
             resp_id = f"resp_{uuid.uuid4().hex[:12]}"
             msg_id = f"msg_{uuid.uuid4().hex[:12]}"
             created = int(time.time())
+            cache_prompt = bool(req.get("cache_prompt", True))
 
             parser = InklingStreamParser()
             c_parts, r_parts = [], []
@@ -773,12 +946,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                         tok_q.put(toks[i])
                     return 0
 
-                with rt.lock:
-                    rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
-                    rt.eng_lib.inkling_generate(
-                        rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                        TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
-                    )
+                rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
                 tok_q.put(None)
                 wt.join()
                 for ev in parser.finish_flush():
@@ -823,12 +991,14 @@ def make_handler(rt: Metal4Runtime, alias: str):
                             c_parts.append(ev[1])
                 return 0
 
-            with rt.lock:
-                rt.eng_lib.inkling_set_cache(rt.eng_h, ctypes.c_int(1 if req.get("cache_prompt", True) else 0))
-                rt.eng_lib.inkling_generate(
-                    rt.eng_h, p_arr, len(prompt_ids), max_tokens,
-                    TOK_EOS, TOK_EOT, on_tok, None, ctypes.byref(stats),
-                )
+            try:
+                rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+            except ValueError as exc:
+                self._send_json(400, {"error": {"message": str(exc)}})
+                return
+            if rc != 0:
+                self._send_json(500, {"error": {"message": "Engine generation error"}})
+                return
             for ev in parser.finish_flush():
                 if ev[0] == "text":
                     c_parts.append(ev[1])
@@ -841,11 +1011,14 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     "id": f"fc_{uuid.uuid4().hex[:10]}", "type": "function_call", "status": "completed",
                     "call_id": tc["id"], "name": tc["function"]["name"], "arguments": tc["function"]["arguments"],
                 })
+            timings = _make_timings(stats)
+            if vis_ms > 0.0:
+                timings["vision_ms"] = round(vis_ms, 2)
             self._send_json(200, {
                 "id": resp_id, "object": "response", "created_at": created, "status": "completed", "model": alias,
                 "output": output_items, "output_text": full_text,
                 "usage": {"input_tokens": stats.prompt_tokens, "output_tokens": stats.generated_tokens, "total_tokens": stats.prompt_tokens + stats.generated_tokens},
-                "timings": _make_timings(stats),
+                "timings": timings,
             })
 
     return Handler
@@ -855,6 +1028,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--dspark", default="")
+    ap.add_argument("--mmproj", default="")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8002)
     ap.add_argument("--ctx", type=int, default=32768)
@@ -893,11 +1067,12 @@ def main():
         args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost,
         args.moe_v12_mode, args.moe_draft_k, args.moe_mass,
         args.tree_thresh, args.tree_b_k, args.dspark_q2, args.nvfp4a, args.moe_vq, args.chain_thresh,
+        args.mmproj,
     )
     srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
     print(
-        f"InklingMetal4 v15.6 server ready on http://{args.host}:{args.port}/v1 "
-        f"(ctx={args.ctx}, nvfp4a={args.nvfp4a}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "
+        f"InklingMetal4 v17.0 server ready on http://{args.host}:{args.port}/v1 "
+        f"(ctx={args.ctx}, nvfp4a={args.nvfp4a}, vision={rt.has_vision}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "
         f"n_draft={args.n_draft}, tau={args.tau}, tree={args.tree_thresh}/{args.tree_b_k}, "
         f"ds_lm_q2={args.dspark_lm_q2}, moe_vq={args.moe_vq}, ngram={args.ngram})",
         flush=True,

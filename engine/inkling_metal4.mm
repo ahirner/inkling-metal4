@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <ImageIO/ImageIO.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #include "gguf.hpp"
 #include <algorithm>
@@ -62,6 +64,13 @@ struct Q2QuantParams {
     uint32_t has_scale;
     uint32_t d_shift;
 };
+
+struct VisPatchParams { uint32_t H_orig, W_orig, H_pad, W_pad, gh, gw; };
+struct VisGemmParams  { uint32_t N, M, K, has_bias, mode; };
+struct VisRopeParams  { uint32_t N, gh, gw; float inv_sqrt_hd; };
+struct VisAttnParams  { uint32_t N, H; };
+struct VisMergeParams { uint32_t gh, gw, mh, mw; };
+struct VisQKVParams   { uint64_t wq_off, bq_off, wk_off, bk_off, wv_off, bv_off; uint32_t N; };
 
 struct QKVFusedParams {
     uint64_t w_off[8];
@@ -162,6 +171,13 @@ struct DSparkLayer {
     TensorRef ffn_gate, ffn_up, ffn_down;
 };
 
+struct VisBlock {
+    TensorRef ln1_w, ln1_b, ln2_w, ln2_b;
+    TensorRef ls1_w, ls2_w;
+    TensorRef wq, bq, wk, bk, wv, bv, wo, bo;
+    TensorRef ffn_up_w, ffn_up_b, ffn_dn_w, ffn_dn_b;
+};
+
 class InklingMetal4Engine {
 public:
     static constexpr uint32_t D = 2304, H = 24, HKV = 8, HD = 128, D_REL = 16;
@@ -170,11 +186,12 @@ public:
     static constexpr uint32_t FF_EXP = 1152, V_UNPAD = 200058, MAX_B = 8, PREF_MAX_B = 640;
     static constexpr uint32_t DS_LAYERS = 3, DS_FF = 9216;
 
-    GGUFFile gguf, ds_gguf;
+    GGUFFile gguf, ds_gguf, vis_gguf;
     bool has_dspark = false;
+    bool has_vision = false;
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLBuffer> weightsBuf = nil, dsWeightsBuf = nil;
+    id<MTLBuffer> weightsBuf = nil, dsWeightsBuf = nil, visWeightsBuf = nil;
     id<MTLBuffer> q4aQsBuf = nil, q4aDBuf = nil;
     id<MTLBuffer> attnQ2QsBuf = nil, attnQ2DBuf = nil;
     id<MTLBuffer> dsQ4aQsBuf = nil, dsQ4aDBuf = nil;
@@ -208,6 +225,10 @@ public:
     id<MTLComputePipelineState> p_f32_to_f16, p_gemm_q4a_nax, p_fused_qkv_q4a_nax, p_loop_dn_q4a_prefill, p_loop_dn_q4a_nax, p_loop_ap_q4a_nax;
     id<MTLComputePipelineState> p_moe_prefill_group, p_moe_gather_x_half, p_moe_gu_nvfp4a_prefill, p_moe_dn_nvfp4a_prefill, p_moe_red8_packed, p_flash_attn_prefill;
     id<MTLComputePipelineState> p_shortconv_prefill, p_shortconv_save, p_mega_qkvr_prefill, p_mega_qkvr_save;
+    // v17 Native Metal 4.0 NAX Vision pipelines
+    id<MTLComputePipelineState> p_vis_extract_patches, p_vis_pos_cls_preln, p_vis_layernorm_f16;
+    id<MTLComputePipelineState> p_vis_gemm_f16_nax, p_vis_qkv_fused_nax, p_vis_rope_qkv_pack, p_vis_flash_attn_nax, p_vis_spatial_merge_h;
+    id<MTLComputePipelineState> p_scatter_img_embeds;
     id<MTLComputePipelineState> p_fwht64, p_fwht64_masked, p_q_nvfp4_vq4, p_q_nvfp4_q2s32, p_q_nvfp4_q2s16, p_q_nvfp4_vq3, p_moe_gu_vq4, p_moe_dn_vq4, p_moe_gu_vq3, p_moe_dn_vq3;
     id<MTLComputePipelineState> p_compact_tree_kv, p_compact_tfeats;
     id<MTLComputePipelineState> p_lm_q4, p_lm_q4a_b1, p_lm_q8, p_lm_bf16, p_argmax2, p_argmax2_val, p_copy;
@@ -230,6 +251,15 @@ public:
     TensorRef ds_fuse, ds_norm, ds_mask_embd, ds_out_norm;
     TensorRef ds_hidden_out, ds_hidden_out_b, ds_joint_w, ds_joint_b, ds_markov_w1;
     DSparkLayer ds_layers[DS_LAYERS];
+
+    // Vision (mmproj) tensors & reusable GPU scratch
+    static constexpr uint32_t VIS_D = 1024, VIS_FF = 4096, VIS_H = 16, VIS_HD = 64, VIS_LAYERS = 23, VIS_PATCH = 20, VIS_MERGE = 2;
+    TensorRef vis_cls_emb, vis_cls_pos, vis_patch_w, vis_pos_emb, vis_pre_ln_w, vis_pre_ln_b, vis_mm1_w, vis_mm2_w;
+    VisBlock vis_blks[VIS_LAYERS];
+    uint32_t vis_cap_n = 0, vis_cap_rgb = 0;
+    id<MTLBuffer> vis_b_rgb, vis_b_patches_h, vis_b_patch_out, vis_b_x, vis_b_x2, vis_b_x_h;
+    id<MTLBuffer> vis_b_q, vis_b_k, vis_b_v, vis_b_qh, vis_b_kh, vis_b_vh, vis_b_ao_h, vis_b_ffn_h, vis_b_merge_h, vis_b_m1_h, vis_b_out;
+    id<MTLBuffer> b_img_slot_map;
 
     uint32_t full_ctx = 4096, swa_cap = 1792;
     id<MTLBuffer> k_cache[N_SLOTS], v_cache[N_SLOTS];
@@ -343,6 +373,7 @@ public:
         std::string v8_path = "engine/v8_kernels.metal", v9_path = "engine/v9_kernels.metal", v10_path = "engine/v10_kernels.metal", v11_path = "engine/v11_kernels.metal", v12_path = "engine/v12_kernels.metal";
         std::string v15t_path = "engine/v15_vq_tables.metal", v15k_path = "engine/v15_vq_kernels.metal", v15d_path = "engine/v15_fast_dense.metal";
         std::string v16p_path = "engine/v16_prefill_kernels.metal";
+        std::string v17v_path = "engine/v17_vision_kernels.metal";
         auto slash = metal_path.find_last_of('/');
         if (slash != std::string::npos) {
             std::string dir = metal_path.substr(0, slash + 1);
@@ -355,9 +386,10 @@ public:
             v15k_path = dir + "v15_vq_kernels.metal";
             v15d_path = dir + "v15_fast_dense.metal";
             v16p_path = dir + "v16_prefill_kernels.metal";
+            v17v_path = dir + "v17_vision_kernels.metal";
         }
-        std::ifstream mf(metal_path), dmf(ds_metal_path), v8f(v8_path), v9f(v9_path), v10f(v10_path), v11f(v11_path), v12f(v12_path), v15tf(v15t_path), v15kf(v15k_path), v15df(v15d_path), v16pf(v16p_path);
-        if (!mf || !dmf || !v8f || !v9f || !v10f || !v11f || !v12f || !v15tf || !v15kf || !v15df || !v16pf) throw std::runtime_error("Cannot read Metal shader files (incl. v8..v16)");
+        std::ifstream mf(metal_path), dmf(ds_metal_path), v8f(v8_path), v9f(v9_path), v10f(v10_path), v11f(v11_path), v12f(v12_path), v15tf(v15t_path), v15kf(v15k_path), v15df(v15d_path), v16pf(v16p_path), v17vf(v17v_path);
+        if (!mf || !dmf || !v8f || !v9f || !v10f || !v11f || !v12f || !v15tf || !v15kf || !v15df || !v16pf || !v17vf) throw std::runtime_error("Cannot read Metal shader files (incl. v8..v17)");
         std::stringstream ss; ss << mf.rdbuf() << "\n" << dmf.rdbuf() << "\n" << v8f.rdbuf() << "\n" << v9f.rdbuf() << "\n" << v10f.rdbuf() << "\n" << v11f.rdbuf() << "\n" << v12f.rdbuf() << "\n" << v15tf.rdbuf() << "\n" << v15kf.rdbuf() << "\n" << v15df.rdbuf();
         NSString* src = [NSString stringWithUTF8String:ss.str().c_str()];
         MTLCompileOptions* opts = [MTLCompileOptions new];
@@ -372,6 +404,10 @@ public:
         opts4.mathMode = MTLMathModeFast;
         id<MTLLibrary> lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss16.str().c_str()] options:opts4 error:&err];
         if (!lib4) throw std::runtime_error(std::string("Metal 4.0 v16 compile error:\n") + err.localizedDescription.UTF8String);
+
+        std::stringstream ss17; ss17 << v17vf.rdbuf();
+        id<MTLLibrary> lib4v = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss17.str().c_str()] options:opts4 error:&err];
+        if (!lib4v) throw std::runtime_error(std::string("Metal 4.0 v17 vision compile error:\n") + err.localizedDescription.UTF8String);
 
         p_embed_bf16   = makePSO(lib, @"k_embed_norm_bf16");
         p_embed_q8     = makePSO(lib, @"k_embed_norm_q8_0");
@@ -492,6 +528,15 @@ public:
         p_shortconv_save        = makePSO(lib4, @"k_shortconv_save_state");
         p_mega_qkvr_prefill     = makePSO(lib4, @"k_mega_qkvr_prefill");
         p_mega_qkvr_save        = makePSO(lib4, @"k_mega_qkvr_save_state");
+        p_vis_extract_patches   = makePSO(lib4v, @"k_vis_extract_patches");
+        p_vis_pos_cls_preln     = makePSO(lib4v, @"k_vis_pos_cls_preln");
+        p_vis_layernorm_f16     = makePSO(lib4v, @"k_vis_layernorm_f16");
+        p_vis_gemm_f16_nax      = makePSO(lib4v, @"k_vis_gemm_f16_nax");
+        p_vis_qkv_fused_nax     = makePSO(lib4v, @"k_vis_qkv_fused_nax");
+        p_vis_rope_qkv_pack     = makePSO(lib4v, @"k_vis_rope_qkv_pack");
+        p_vis_flash_attn_nax    = makePSO(lib4v, @"k_vis_flash_attn_nax");
+        p_vis_spatial_merge_h   = makePSO(lib4v, @"k_vis_spatial_merge_h");
+        p_scatter_img_embeds    = makePSO(lib4v, @"k_scatter_img_embeds");
         p_moe_red8     = makePSO(lib, @"k_moe_reduce8");
         p_moe_red8_masked = makePSO(lib, @"k_moe_reduce8_masked");
         p_lm_q4        = makePSO(lib, @"k_lm_head_argmax_stage1_q4_0");
@@ -660,6 +705,7 @@ public:
         b_draft_val = allocBuf(MAX_B * sizeof(float));
         b_dummy = allocBuf(256);
         b_tfeats = allocBuf(4 * PREF_MAX_B * D * sizeof(float));
+        b_img_slot_map = allocBuf(PREF_MAX_B * sizeof(int32_t));
 
         // Repack all target Q4_0 non-MoE weights into 16B-aligned split-scale Q4A!
         {
@@ -686,7 +732,7 @@ public:
         }
 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
-        printf("InklingMetal4 v16.0 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s, NAX-prefill=%s)\n",
+        printf("InklingMetal4 v17.0 ready in %.1f ms (target=%.2f GB, Q4A=%s, dspark=%s, NAX-prefill=%s)\n",
                ms, gguf.file_size / 1e9, q4aQsBuf ? "ON" : "OFF",
                has_dspark ? "ON (28.8MB SLC folded Markov)" : "OFF",
                p_gemm_q4a_nax ? "ON" : "OFF");
@@ -1229,6 +1275,329 @@ public:
             }
         }
         printf("  Precomputed 28.8 MB SLC folded Markov + Q2_S32 DSpark drafter on GPU in %.1f ms\n", fms);
+    }
+
+    // ========================================================================
+    // Native Metal 4.0 NAX Vision Encoder (v17.0) — Zero External Dependencies
+    //   Mmaps mmproj-F16.gguf directly, runs all 23 ViT layers + 2x2 merger +
+    //   projector MLP in a single GPU command buffer via M5 Max NAX!
+    // ========================================================================
+    void loadVision(const std::string& mmproj_path) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        vis_gguf.open(mmproj_path);
+        size_t aligned_len = (vis_gguf.file_size + 16383ULL) & ~16383ULL;
+        visWeightsBuf = [dev newBufferWithBytesNoCopy:vis_gguf.base length:aligned_len
+                                             options:MTLResourceStorageModeShared deallocator:nil];
+        if (!visWeightsBuf) throw std::runtime_error("Failed to map mmproj weights buffer");
+
+        vis_cls_emb  = refFrom(vis_gguf, "v.class_embd");
+        vis_cls_pos  = refFrom(vis_gguf, "v.class_position_embd.weight");
+        vis_patch_w  = refFrom(vis_gguf, "v.patch_embd.weight");
+        vis_pos_emb  = refFrom(vis_gguf, "v.position_embd.weight");
+        vis_pre_ln_w = refFrom(vis_gguf, "v.pre_ln.weight");
+        vis_pre_ln_b = refFrom(vis_gguf, "v.pre_ln.bias");
+        vis_mm1_w    = refFrom(vis_gguf, "mm.1.weight");
+        vis_mm2_w    = refFrom(vis_gguf, "mm.2.weight");
+
+        for (uint32_t i = 0; i < VIS_LAYERS; ++i) {
+            std::string p = "v.blk." + std::to_string(i) + ".";
+            auto& b = vis_blks[i];
+            b.ln1_w    = refFrom(vis_gguf, p + "ln1.weight");
+            b.ln1_b    = refFrom(vis_gguf, p + "ln1.bias");
+            b.ln2_w    = refFrom(vis_gguf, p + "ln2.weight");
+            b.ln2_b    = refFrom(vis_gguf, p + "ln2.bias");
+            b.ls1_w    = refFrom(vis_gguf, p + "ls1.weight");
+            b.ls2_w    = refFrom(vis_gguf, p + "ls2.weight");
+            b.wq       = refFrom(vis_gguf, p + "attn_q.weight");
+            b.bq       = refFrom(vis_gguf, p + "attn_q.bias");
+            b.wk       = refFrom(vis_gguf, p + "attn_k.weight");
+            b.bk       = refFrom(vis_gguf, p + "attn_k.bias");
+            b.wv       = refFrom(vis_gguf, p + "attn_v.weight");
+            b.bv       = refFrom(vis_gguf, p + "attn_v.bias");
+            b.wo       = refFrom(vis_gguf, p + "attn_out.weight");
+            b.bo       = refFrom(vis_gguf, p + "attn_out.bias");
+            b.ffn_up_w = refFrom(vis_gguf, p + "ffn_up.weight");
+            b.ffn_up_b = refFrom(vis_gguf, p + "ffn_up.bias");
+            b.ffn_dn_w = refFrom(vis_gguf, p + "ffn_down.weight");
+            b.ffn_dn_b = refFrom(vis_gguf, p + "ffn_down.bias");
+        }
+        has_vision = true;
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        printf("  Loaded native Metal 4.0 NAX Vision Encoder (%s, %.1f MB) in %.1f ms\n",
+               mmproj_path.c_str(), vis_gguf.file_size / 1e6, ms);
+    }
+
+    void ensureVisionScratch(uint32_t N, uint32_t rgb_bytes) {
+        if (rgb_bytes > vis_cap_rgb) {
+            vis_cap_rgb = std::max(rgb_bytes, vis_cap_rgb * 2u);
+            vis_b_rgb = allocBuf(std::max<size_t>(256, vis_cap_rgb));
+        }
+        if (N > vis_cap_n) {
+            vis_cap_n = std::max(N, std::max(1088u, vis_cap_n * 2u));
+            uint32_t max_p = vis_cap_n;
+            uint32_t max_m = (max_p + 3) / 4;
+            vis_b_patches_h = allocBuf(uint64_t(max_p) * 1200 * sizeof(uint16_t));
+            vis_b_patch_out = allocBuf(uint64_t(max_p) * VIS_D * sizeof(float));
+            vis_b_x         = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(float));
+            vis_b_x2        = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(float));
+            vis_b_x_h       = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(uint16_t));
+            vis_b_q         = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(float));
+            vis_b_k         = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(float));
+            vis_b_v         = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(float));
+            vis_b_qh        = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(uint16_t));
+            vis_b_kh        = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(uint16_t));
+            vis_b_vh        = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(uint16_t));
+            vis_b_ao_h      = allocBuf(uint64_t(vis_cap_n) * VIS_D * sizeof(uint16_t));
+            vis_b_ffn_h     = allocBuf(uint64_t(vis_cap_n) * VIS_FF * sizeof(uint16_t));
+            vis_b_merge_h   = allocBuf(uint64_t(max_m) * VIS_FF * sizeof(uint16_t));
+            vis_b_m1_h      = allocBuf(uint64_t(max_m) * VIS_FF * sizeof(uint16_t));
+            vis_b_out       = allocBuf(uint64_t(max_m) * D * sizeof(float));
+        }
+    }
+
+    static bool decodeImageBytesToRGB(const uint8_t* bytes, size_t len,
+                                      std::vector<uint8_t>& rgb_out, uint32_t& out_w, uint32_t& out_h) {
+        @autoreleasepool {
+            CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, bytes, (CFIndex)len, kCFAllocatorNull);
+            if (!data) return false;
+            CGImageSourceRef src = CGImageSourceCreateWithData(data, nil);
+            CFRelease(data);
+            if (!src) return false;
+            CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, nil);
+            CFRelease(src);
+            if (!img) return false;
+
+            size_t w = CGImageGetWidth(img);
+            size_t h = CGImageGetHeight(img);
+            if (w == 0 || h == 0) { CGImageRelease(img); return false; }
+
+            std::vector<uint8_t> rgba(w * h * 4, 0);
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+            CGContextRef ctx = CGBitmapContextCreate(
+                rgba.data(), w, h, 8, w * 4, cs,
+                (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big);
+            CGColorSpaceRelease(cs);
+            if (!ctx) { CGImageRelease(img); return false; }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+            CGContextRelease(ctx);
+            CGImageRelease(img);
+
+            // Composite transparency onto Inkling2's exact 8x8 checkerboard (204 / 153)
+            rgb_out.resize(w * h * 3);
+            for (size_t y = 0; y < h; ++y) {
+                size_t yr = y >> 3;
+                for (size_t x = 0; x < w; ++x) {
+                    const uint8_t* p = rgba.data() + (y * w + x) * 4;
+                    uint8_t* d = rgb_out.data() + (y * w + x) * 3;
+                    uint32_t a = p[3];
+                    if (a == 255) {
+                        d[0] = p[0]; d[1] = p[1]; d[2] = p[2];
+                    } else {
+                        uint32_t bg = (((yr + (x >> 3)) & 1u) == 0u) ? 204u : 153u;
+                        uint32_t add = (bg * (255u - a) + 127u) / 255u;
+                        d[0] = (uint8_t)std::min<uint32_t>(255u, p[0] + add);
+                        d[1] = (uint8_t)std::min<uint32_t>(255u, p[1] + add);
+                        d[2] = (uint8_t)std::min<uint32_t>(255u, p[2] + add);
+                    }
+                }
+            }
+            out_w = (uint32_t)w;
+            out_h = (uint32_t)h;
+            return true;
+        }
+    }
+
+    void encodeVisGemm(id<MTLComputeCommandEncoder> enc,
+                       id<MTLBuffer> x_h, const TensorRef& w_ref,
+                       const TensorRef* b_ref, const TensorRef* ls_ref, id<MTLBuffer> res_in,
+                       id<MTLBuffer> y_f32, id<MTLBuffer> y_h,
+                       uint32_t N, uint32_t M, uint32_t K, uint32_t mode) {
+        VisGemmParams gp{N, M, K, (b_ref && b_ref->valid) ? 1u : 0u, mode};
+        [enc setComputePipelineState:p_vis_gemm_f16_nax];
+        [enc setBuffer:x_h offset:0 atIndex:0];
+        [enc setBuffer:visWeightsBuf offset:w_ref.offset atIndex:1];
+        [enc setBuffer:(b_ref && b_ref->valid ? visWeightsBuf : b_dummy) offset:(b_ref && b_ref->valid ? b_ref->offset : 0) atIndex:2];
+        [enc setBuffer:(ls_ref && ls_ref->valid ? visWeightsBuf : b_dummy) offset:(ls_ref && ls_ref->valid ? ls_ref->offset : 0) atIndex:3];
+        [enc setBuffer:(res_in ? res_in : b_dummy) offset:0 atIndex:4];
+        [enc setBuffer:(y_f32 ? y_f32 : b_dummy) offset:0 atIndex:5];
+        [enc setBuffer:(y_h ? y_h : b_dummy) offset:0 atIndex:6];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (N + 63) / 64, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    void encodeImageRGB(const uint8_t* rgb_u8, uint32_t W_orig, uint32_t H_orig,
+                        std::vector<float>& out_embeds, uint32_t& out_mh, uint32_t& out_mw,
+                        double* out_ms = nullptr) {
+        if (!has_vision) throw std::runtime_error("Vision encoder not loaded (pass --mmproj)");
+        auto t0 = std::chrono::high_resolution_clock::now();
+
+        const uint32_t unit = VIS_PATCH * VIS_MERGE; // 40
+        const uint32_t mh = (H_orig + unit - 1) / unit;
+        const uint32_t mw = (W_orig + unit - 1) / unit;
+        const uint32_t H_pad = mh * unit;
+        const uint32_t W_pad = mw * unit;
+        const uint32_t gh = mh * VIS_MERGE;
+        const uint32_t gw = mw * VIS_MERGE;
+        const uint32_t P = gh * gw;
+        const uint32_t N = 1 + P;
+        const uint32_t N_out = mh * mw;
+
+        uint32_t rgb_bytes = W_orig * H_orig * 3;
+        ensureVisionScratch(N, rgb_bytes);
+        std::memcpy(vis_b_rgb.contents, rgb_u8, rgb_bytes);
+
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            // 1. Extract 20x20x3 patches (padded with -1.0 raw, normalized to [-1, 1])
+            VisPatchParams pp{H_orig, W_orig, H_pad, W_pad, gh, gw};
+            [enc setComputePipelineState:p_vis_extract_patches];
+            [enc setBuffer:vis_b_rgb offset:0 atIndex:0];
+            [enc setBuffer:vis_b_patches_h offset:0 atIndex:1];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(P, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // 2. Patch embedding: [P, 1200] @ [1024, 1200]^T -> [P, 1024]
+            encodeVisGemm(enc, vis_b_patches_h, vis_patch_w, nullptr, nullptr, nil, vis_b_patch_out, nil, P, VIS_D, 1200, 0);
+
+            // 3. Bilinear 32x32 PosEmbed + CLS token + Pre-LayerNorm -> vis_b_x [N, 1024]
+            [enc setComputePipelineState:p_vis_pos_cls_preln];
+            [enc setBuffer:vis_b_patch_out offset:0 atIndex:0];
+            [enc setBuffer:visWeightsBuf offset:vis_cls_emb.offset atIndex:1];
+            [enc setBuffer:visWeightsBuf offset:vis_cls_pos.offset atIndex:2];
+            [enc setBuffer:visWeightsBuf offset:vis_pos_emb.offset atIndex:3];
+            [enc setBuffer:visWeightsBuf offset:vis_pre_ln_w.offset atIndex:4];
+            [enc setBuffer:visWeightsBuf offset:vis_pre_ln_b.offset atIndex:5];
+            [enc setBuffer:vis_b_x offset:0 atIndex:6];
+            [enc setBytes:&pp length:sizeof(pp) atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // 4. 23 Vision Transformer Blocks
+            VisRopeParams rp{N, gh, gw, 1.0f / sqrtf((float)VIS_HD)};
+            VisAttnParams ap{N, VIS_H};
+            for (uint32_t l = 0; l < VIS_LAYERS; ++l) {
+                const auto& B = vis_blks[l];
+
+                // LN1 -> half
+                [enc setComputePipelineState:p_vis_layernorm_f16];
+                [enc setBuffer:vis_b_x offset:0 atIndex:0];
+                [enc setBuffer:visWeightsBuf offset:B.ln1_w.offset atIndex:1];
+                [enc setBuffer:visWeightsBuf offset:B.ln1_b.offset atIndex:2];
+                [enc setBuffer:vis_b_x_h offset:0 atIndex:3];
+                [enc setBytes:&N length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // Fused Single-Dispatch Q+K+V NAX GEMM (V_h directly head-major half!)
+                VisQKVParams qkvp{B.wq.offset, B.bq.offset, B.wk.offset, B.bk.offset, B.wv.offset, B.bv.offset, N};
+                [enc setComputePipelineState:p_vis_qkv_fused_nax];
+                [enc setBuffer:vis_b_x_h offset:0 atIndex:0];
+                [enc setBuffer:visWeightsBuf offset:0 atIndex:1];
+                [enc setBuffer:vis_b_q offset:0 atIndex:2];
+                [enc setBuffer:vis_b_k offset:0 atIndex:3];
+                [enc setBuffer:vis_b_vh offset:0 atIndex:4];
+                [enc setBytes:&qkvp length:sizeof(qkvp) atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(VIS_D / 64, (N + 63) / 64, 3) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // Axial 2D RoPE + Q scale + Head-Major half pack (Q & K only; V_h already packed!)
+                [enc setComputePipelineState:p_vis_rope_qkv_pack];
+                [enc setBuffer:vis_b_q offset:0 atIndex:0];
+                [enc setBuffer:vis_b_k offset:0 atIndex:1];
+                [enc setBuffer:vis_b_qh offset:0 atIndex:2];
+                [enc setBuffer:vis_b_kh offset:0 atIndex:3];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(VIS_H, N, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                // Bidirectional NAX FlashAttention (BQ=64, BKV=32, HD=64) -> vis_b_ao_h [N, 1024] half
+                [enc setComputePipelineState:p_vis_flash_attn_nax];
+                [enc setBuffer:vis_b_qh offset:0 atIndex:0];
+                [enc setBuffer:vis_b_kh offset:0 atIndex:1];
+                [enc setBuffer:vis_b_vh offset:0 atIndex:2];
+                [enc setBuffer:vis_b_ao_h offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(VIS_H, (N + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // Attn Out + bias * ls1 + residual -> vis_b_x2 (separate buffer: never alias res_in == y_f32 in cooperative_tensor!)
+                encodeVisGemm(enc, vis_b_ao_h, B.wo, &B.bo, &B.ls1_w, vis_b_x, vis_b_x2, nil, N, VIS_D, VIS_D, 3);
+
+                // LN2 -> half
+                [enc setComputePipelineState:p_vis_layernorm_f16];
+                [enc setBuffer:vis_b_x2 offset:0 atIndex:0];
+                [enc setBuffer:visWeightsBuf offset:B.ln2_w.offset atIndex:1];
+                [enc setBuffer:visWeightsBuf offset:B.ln2_b.offset atIndex:2];
+                [enc setBuffer:vis_b_x_h offset:0 atIndex:3];
+                [enc setBytes:&N length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // FFN Up + bias + GELU_ERF -> vis_b_ffn_h [N, 4096] half
+                encodeVisGemm(enc, vis_b_x_h, B.ffn_up_w, &B.ffn_up_b, nullptr, nil, nil, vis_b_ffn_h, N, VIS_FF, VIS_D, 2);
+
+                // FFN Down + bias * ls2 + residual -> vis_b_x
+                encodeVisGemm(enc, vis_b_ffn_h, B.ffn_dn_w, &B.ffn_dn_b, &B.ls2_w, vis_b_x2, vis_b_x, nil, N, VIS_D, VIS_FF, 3);
+            }
+
+            // 5. 2x2 Spatial Merge (drop CLS) -> vis_b_merge_h [N_out, 4096] half
+            VisMergeParams mp{gh, gw, mh, mw};
+            [enc setComputePipelineState:p_vis_spatial_merge_h];
+            [enc setBuffer:vis_b_x offset:0 atIndex:0];
+            [enc setBuffer:vis_b_merge_h offset:0 atIndex:1];
+            [enc setBytes:&mp length:sizeof(mp) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(N_out, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // 6. Projector MLP: mm.1 (4096->4096, GELU_ERF, no bias) -> mm.2 (4096->2304, no bias)
+            encodeVisGemm(enc, vis_b_merge_h, vis_mm1_w, nullptr, nullptr, nil, nil, vis_b_m1_h, N_out, VIS_FF, VIS_FF, 2);
+            encodeVisGemm(enc, vis_b_m1_h, vis_mm2_w, nullptr, nullptr, nil, vis_b_out, nil, N_out, D, VIS_FF, 0);
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+        }
+
+        out_embeds.resize(uint64_t(N_out) * D);
+        std::memcpy(out_embeds.data(), vis_b_out.contents, out_embeds.size() * sizeof(float));
+        out_mh = mh; out_mw = mw;
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+        if (out_ms) *out_ms = ms;
+    }
+
+    void testVisionOracle() {
+        printf("\n=== Native Metal 4.0 NAX Vision Encoder Oracle & Speed Test ===\n");
+        // Test 1: 120x120 solid white (255,255,255 -> 1.0f) — matches llama-mtmd-debug --image white -n 120!
+        {
+            std::vector<uint8_t> rgb(120 * 120 * 3, 255);
+            std::vector<float> emb; uint32_t mh = 0, mw = 0; double ms = 0;
+            encodeImageRGB(rgb.data(), 120, 120, emb, mh, mw, &ms); // warmup
+            encodeImageRGB(rgb.data(), 120, 120, emb, mh, mw, &ms);
+            double sum = 0; for (float v : emb) sum += v;
+            printf("[white 120x120] grid=%ux%u (%zu toks) | %.2f ms | sum=%.4f\n", mh, mw, emb.size() / D, ms, sum);
+            printf("  tok0[0..2]  = [%.4f, %.4f, %.4f] (llama ref: [-0.1803, -0.0539, -0.1245])\n", emb[0], emb[1], emb[2]);
+            printf("  tok0[-3..]  = [%.4f, %.4f, %.4f] (llama ref: [ 0.0833,  0.1983,  0.0171])\n", emb[D-3], emb[D-2], emb[D-1]);
+            printf("  tok1[0..2]  = [%.4f, %.4f, %.4f] (llama ref: [-0.0466, -0.1369, -0.0107])\n", emb[D+0], emb[D+1], emb[D+2]);
+            printf("  tok8[0..2]  = [%.4f, %.4f, %.4f] (llama ref: [-0.1101, -0.0796,  0.0877])\n", emb[8*D+0], emb[8*D+1], emb[8*D+2]);
+        }
+        // Test 2: Latency sweep across 640x640, 1024x768, 1280x720
+        const uint32_t sizes[][2] = {{640, 640}, {1024, 768}, {1280, 720}};
+        for (auto& sz : sizes) {
+            uint32_t W = sz[0], H = sz[1];
+            std::vector<uint8_t> rgb(W * H * 3);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x) {
+                    rgb[(y * W + x) * 3 + 0] = (uint8_t)((x * 255) / W);
+                    rgb[(y * W + x) * 3 + 1] = (uint8_t)((y * 255) / H);
+                    rgb[(y * W + x) * 3 + 2] = (uint8_t)(((x + y) * 255) / (W + H));
+                }
+            std::vector<float> emb; uint32_t mh = 0, mw = 0; double ms = 0, best_ms = 1e9;
+            encodeImageRGB(rgb.data(), W, H, emb, mh, mw, &ms); // warmup
+            for (int it = 0; it < 5; ++it) {
+                encodeImageRGB(rgb.data(), W, H, emb, mh, mw, &ms);
+                best_ms = std::min(best_ms, ms);
+            }
+            printf("[%ux%u] patches=%u -> %u LM toks | best=%.2f ms (%.0f patches/s)\n",
+                   W, H, 1 + 4 * mh * mw, mh * mw, best_ms, (4.0 * mh * mw) / (best_ms / 1000.0));
+        }
     }
 
     void reset() {
@@ -2473,8 +2842,12 @@ public:
     void forwardBatch(const int32_t* tokens, uint32_t B, int32_t* out_tokens,
                       bool compute_logits = true, bool save_conv_hist = false,
                       float* out_max_vals = nullptr, float* out_draft_logits = nullptr,
-                      uint32_t branch_b_start = 0, bool inject_dspark = false) {
+                      uint32_t branch_b_start = 0, bool inject_dspark = false,
+                      id<MTLBuffer> img_embeds_buf = nil, const int32_t* img_slot_map = nullptr) {
         std::memcpy(b_tokens.contents, tokens, B * sizeof(int32_t));
+        if (img_embeds_buf && img_slot_map) {
+            std::memcpy(b_img_slot_map.contents, img_slot_map, B * sizeof(int32_t));
+        }
         const uint64_t stride_bd = uint64_t(B) * D * sizeof(float);
         const uint64_t tfeat_stride = uint64_t(PREF_MAX_B) * D * sizeof(float);
 
@@ -2491,6 +2864,14 @@ public:
                 [enc setBuffer:b_cur offset:0 atIndex:3];
                 [enc setBytes:&d_val length:4 atIndex:4]; [enc setBytes:&eps length:4 atIndex:5];
                 [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                if (img_embeds_buf && img_slot_map) {
+                    [enc setComputePipelineState:p_scatter_img_embeds];
+                    [enc setBuffer:img_embeds_buf offset:0 atIndex:0];
+                    [enc setBuffer:b_img_slot_map offset:0 atIndex:1];
+                    [enc setBuffer:b_cur offset:0 atIndex:2];
+                    [enc setBytes:&d_val length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                }
             }
 
             uint32_t n_blocks = 0;
@@ -3689,8 +4070,12 @@ public:
 
     typedef int (*TokenCB)(const int32_t* tokens, int n_tokens, void* user_data);
 
+    std::vector<float> last_vis_embeds;
+
     void generateStream(const int32_t* prompt_tokens, int n_prompt, int max_tokens,
-                        int32_t eos_id, int32_t eot_id, TokenCB cb, void* ud, GenStats* st) {
+                        int32_t eos_id, int32_t eot_id, TokenCB cb, void* ud, GenStats* st,
+                        const float* img_embeds = nullptr, int n_img_embeds = 0,
+                        const int32_t* img_slot_map = nullptr, const int32_t* cache_key_tokens = nullptr) {
         if (n_prompt <= 0) return;
         if ((uint32_t)n_prompt + 8u >= full_ctx) {
             throw std::runtime_error("Prompt length exceeds engine max_ctx (" + std::to_string(n_prompt) + " >= " + std::to_string(full_ctx) + ")");
@@ -3698,6 +4083,13 @@ public:
         int safe_max = std::min<int>(max_tokens, (int)(full_ctx - (uint32_t)n_prompt - 8u));
         if (safe_max <= 0) return;
         max_tokens = safe_max;
+
+        const int32_t* key_toks = cache_key_tokens ? cache_key_tokens : prompt_tokens;
+        id<MTLBuffer> img_buf = nil;
+        if (img_embeds && n_img_embeds > 0 && img_slot_map) {
+            size_t nbytes = size_t(n_img_embeds) * D * sizeof(float);
+            img_buf = [dev newBufferWithBytes:img_embeds length:nbytes options:MTLResourceStorageModeShared];
+        }
 
         auto tp0 = std::chrono::high_resolution_clock::now();
         int32_t next_tok = 0;
@@ -3708,7 +4100,7 @@ public:
         if (cfg_prefix_cache) {
             auto prefix_match = [&](const std::vector<int32_t>& ref) -> bool {
                 if (ref.empty() || (int)ref.size() > n_prompt) return false;
-                return std::memcmp(ref.data(), prompt_tokens, ref.size() * sizeof(int32_t)) == 0;
+                return std::memcmp(ref.data(), key_toks, ref.size() * sizeof(int32_t)) == 0;
             };
             // Pick deepest valid exact-prefix state (0=cold, 1=live, 2=ckpt_prompt, 3=ckpt_sys)
             int best_src = 0;
@@ -3777,15 +4169,16 @@ public:
                 int n_ch = (rem + pref_chunk - 1) / pref_chunk;
                 uint32_t chunk = (uint32_t)((rem + n_ch - 1) / n_ch);
                 bool last = (i + (int)chunk == n_prompt);
-                forwardBatch(prompt_tokens + i, chunk, outs, last, false, nullptr, nullptr, 0, use_ds);
+                forwardBatch(prompt_tokens + i, chunk, outs, last, false, nullptr, nullptr, 0, use_ds,
+                             img_buf, img_slot_map ? (img_slot_map + i) : nullptr);
                 if (last) next_tok = outs[chunk - 1];
                 i += (int)chunk;
                 if (cfg_prefix_cache && sys_snap_pos > 0 && i == sys_snap_pos) {
-                    saveCheckpoint(ckpt_sys, prompt_tokens, (size_t)i, use_ds, false, 0);
+                    saveCheckpoint(ckpt_sys, key_toks, (size_t)i, use_ds, false, 0);
                 }
             }
             if (cfg_prefix_cache && n_prompt >= 32) {
-                saveCheckpoint(ckpt_prompt, prompt_tokens, (size_t)n_prompt, use_ds, true, next_tok);
+                saveCheckpoint(ckpt_prompt, key_toks, (size_t)n_prompt, use_ds, true, next_tok);
             }
         }
         auto tp1 = std::chrono::high_resolution_clock::now();
@@ -4006,6 +4399,10 @@ public:
         // Record exact live KV state [0 .. cur_pos-1] for zero-copy next-turn continuation
         if (cfg_prefix_cache && cur_pos <= hist.size()) {
             live_tokens.assign(hist.begin(), hist.begin() + cur_pos);
+            if (cache_key_tokens) {
+                size_t klen = std::min<size_t>((size_t)n_prompt, live_tokens.size());
+                std::memcpy(live_tokens.data(), key_toks, klen * sizeof(int32_t));
+            }
             live_dspark_synced = use_ds;
         } else {
             live_tokens.clear();
@@ -4092,6 +4489,56 @@ void inkling_set_chain(void* h, float chain_thresh) {
 void inkling_set_cache(void* h, int enable) {
     ((InklingMetal4Engine*)h)->cfg_prefix_cache = (enable != 0);
 }
+int inkling_load_vision(void* h, const char* mmproj_path) {
+    try {
+        ((InklingMetal4Engine*)h)->loadVision(mmproj_path);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "inkling_load_vision failed: %s\n", e.what());
+        return -1;
+    }
+}
+int inkling_encode_image_bytes(void* h, const uint8_t* bytes, int len,
+                               uint32_t* out_n_toks, uint32_t* out_mh, uint32_t* out_mw, double* out_ms) {
+    try {
+        auto* eng = (InklingMetal4Engine*)h;
+        std::vector<uint8_t> rgb;
+        uint32_t w = 0, h_px = 0;
+        if (!InklingMetal4Engine::decodeImageBytesToRGB(bytes, (size_t)len, rgb, w, h_px)) {
+            fprintf(stderr, "inkling_encode_image_bytes: failed to decode image (%d bytes)\n", len);
+            return -2;
+        }
+        uint32_t mh = 0, mw = 0; double ms = 0.0;
+        eng->encodeImageRGB(rgb.data(), w, h_px, eng->last_vis_embeds, mh, mw, &ms);
+        if (out_n_toks) *out_n_toks = mh * mw;
+        if (out_mh) *out_mh = mh;
+        if (out_mw) *out_mw = mw;
+        if (out_ms) *out_ms = ms;
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "inkling_encode_image_bytes failed: %s\n", e.what());
+        return -1;
+    }
+}
+void inkling_copy_last_image_embeds(void* h, float* dst) {
+    auto* eng = (InklingMetal4Engine*)h;
+    if (dst && !eng->last_vis_embeds.empty()) {
+        std::memcpy(dst, eng->last_vis_embeds.data(), eng->last_vis_embeds.size() * sizeof(float));
+    }
+}
+int inkling_generate_multimodal(void* h, const int32_t* prompt_tokens, const int32_t* cache_key_tokens,
+                                const int32_t* img_slot_map, const float* img_embeds, int n_img_embeds,
+                                int n_prompt, int max_tokens, int32_t eos_id, int32_t eot_id,
+                                InklingMetal4Engine::TokenCB cb, void* ud, InklingMetal4Engine::GenStats* st) {
+    try {
+        ((InklingMetal4Engine*)h)->generateStream(prompt_tokens, n_prompt, max_tokens, eos_id, eot_id,
+                                                  cb, ud, st, img_embeds, n_img_embeds, img_slot_map, cache_key_tokens);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "inkling_generate_multimodal failed: %s\n", e.what());
+        return -1;
+    }
+}
 int inkling_generate(void* h, const int32_t* prompt_tokens, int n_prompt, int max_tokens,
                      int32_t eos_id, int32_t eot_id, InklingMetal4Engine::TokenCB cb, void* ud,
                      InklingMetal4Engine::GenStats* st) {
@@ -4107,17 +4554,19 @@ int inkling_generate(void* h, const int32_t* prompt_tokens, int n_prompt, int ma
 #else
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "Usage: %s <model.gguf> [--dspark <draft.gguf>] [--n-draft K] [--top-k K] [--n-passes P] [--tokens ...] [--gen N]\n", argv[0]); return 1; }
-    std::string model_path = argv[1], dspark_path = "";
+    std::string model_path = argv[1], dspark_path = "", mmproj_path = "";
     std::string metal_path = "engine/kernels.metal", ds_metal_path = "engine/dspark_kernels.metal";
     std::vector<int32_t> prompt_tokens = {100887,150202,149878,152202,157242,152221,13};
     int n_gen = 256;
     uint32_t n_draft = 4, top_k = 8, top_k_core = 0, n_passes = 3, moe_q2 = 0, attn_q2 = 0, moe_pool = 0;
     uint32_t moe_v12_mode = 0, moe_draft_k = 4, tree_b_k = 2, moe_vq = 0, pref_chunk_arg = 640;
     float adaptive_tau = 0.0f, accept_delta = 0.0f, tree_thresh = 0.0f, moe_mass = 0.85f, chain_thresh = 0.0f;
-    bool do_profile = false, do_profile_prefill = false, dspark_q2 = false, dspark_lm_q2 = false, use_nvfp4a = false;
+    bool do_profile = false, do_profile_prefill = false, do_test_vision = false, dspark_q2 = false, dspark_lm_q2 = false, use_nvfp4a = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--dspark" && i + 1 < argc) dspark_path = argv[++i];
+        else if (a == "--mmproj" && i + 1 < argc) mmproj_path = argv[++i];
+        else if (a == "--test-vision") do_test_vision = true;
         else if (a == "--n-draft" && i + 1 < argc) n_draft = std::stoi(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) top_k = std::stoi(argv[++i]);
         else if (a == "--top-k-core" && i + 1 < argc) top_k_core = std::stoi(argv[++i]);
@@ -4157,6 +4606,11 @@ int main(int argc, char** argv) {
         if (moe_vq > 0) eng.quantizeMoEVQ(moe_vq);
         if (attn_q2 > 0) eng.quantizeAttnQ2(attn_q2);
         if (use_nvfp4a) eng.repackMoENVFP4A();
+        if (!mmproj_path.empty()) eng.loadVision(mmproj_path);
+        if (do_test_vision) {
+            eng.testVisionOracle();
+            return 0;
+        }
         if (do_profile) {
             eng.reset(); eng.profileBreakdown(1, n_draft);
             eng.reset(); eng.profileBreakdown(n_draft + 1, n_draft);

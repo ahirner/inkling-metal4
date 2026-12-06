@@ -221,3 +221,19 @@ With decode already pinned to M5 Max's physical DRAM bandwidth ceiling (`529.7 G
 | `EXP-128` (`PF-007`) | `PREF_MAX_B = 512` + balanced chunking | `2,176 tok/s` (`494.5 ms`) | `2,830 tok/s` | `2,325 tok/s` @ 3K | **KEEP:** Amortized 48-layer weight reads over 512-token chunks |
 | `EXP-129` (`PF-008A`) | `K_STEP = 128` NAX MoE inner loop ablation | `2,110 tok/s` | `~2,740 tok/s` | — | **DISCARD:** Higher SMEM/register pressure slowed MoE GU `62.76 → 64.92 ms` (`+2.1 ms`) |
 | `EXP-130` (**`PF-008` — v16.0**) | **`BQ=64, BKV=32` NAX FlashAttn (zero `sh_Q`, head-major `Q_h`) + `half` `Y_pack` + `PREF_MAX_B = 640` (`swa_cap = 1792`)** | **`2,486.2 tok/s` live server (`435.6 ms`)** / **`2,531.1 tok/s` CLI (`425.1 ms`)** | **`2,962.6 tok/s`** (`216.0 ms` @ 640t) | **`2,458 tok/s` @ 3K** (`16.5×`), **`2,162 tok/s` @ 4.3K**, **`1,953 tok/s` @ 17K**, **`1,592 tok/s` @ 47.6K (`29.9s` vs `283.6s`)** | **PROMOTED DEFAULT (`v16.0`)**: Beats MLX (`2,220 tok/s`) by `+12–14%` on cold prefill; **zero decode regression** (bit-exact `make test` `hash=be13d40c02262cc3`); full 31-task eval: **`26/28 (92.9%)`, `0/31` degens, `146.8 tok/s` mean decode, `146.2s` wall (`2.71×` MLX / `4.15×` `llama.cpp`)** |
+
+
+---
+
+### Phase 17 (`v17.0`, `EXP-131`–`EXP-136`): Native Zero-Dependency Metal 4.0 NAX Vision Encoder (`mmproj`)
+
+To remove the last functional gap for a local multimodal personal assistant without adding any external vision library or affecting text throughput, we ported Inkling-2-Mini's 318M 23-layer Vision Transformer ([`engine/v17_vision_kernels.metal`](engine/v17_vision_kernels.metal)) directly to **Metal 4.0 Hardware Neural Accelerators (`mpp::tensor_ops::matmul2d`)** with zero-copy `mmproj-F16.gguf` mmap loading, macOS native `ImageIO`/`CoreGraphics` decoding (with Inkling-2's exact 8×8 checkerboard RGBA compositing), mixed text+image scatter into our `v16.0` NAX prefill engine, and content-hashed 3-tier prefix KV caching for multi-turn image conversations:
+
+| Exp | Change | `640×640` (1,025p) | `1024×768` (2,081p) | `1280×720` (2,305p) | Status & Finding |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `EXP-131` (`VIS-001`) | Initial Metal 4.0 NAX ViT (`BKV=32` FlashAttn, 3× QKV dispatches) | `25.18 ms` | `68.24 ms` | `77.63 ms` | **KEEP:** 0.0003 exact match vs `llama.cpp` `mmproj` |
+| `EXP-132` (`VIS-002`) | `BKV = 64` NAX Bidirectional FlashAttention (`64×64×64` tiles) | `21.16 ms` | `51.34 ms` | `58.92 ms` | **KEEP:** -16% to -25% across all resolutions |
+| `EXP-133` (`VIS-003`) | Single-dispatch fused NAX QKV + direct head-major `V_h` + FP16 Q/K | `20.20 ms` | `49.62 ms` | `57.23 ms` | **KEEP:** Eliminated 46 barriers & V round-trip (`50.7K patches/s`) |
+| `EXP-134` (`VIS-004`) | `64×128` wide NAX GEMM tile ablation | `20.70 ms` | `49.85 ms` | `62.97 ms` | **DISCARD:** Higher register pressure regressed `1280×720` (+5.7 ms) |
+| `EXP-135` (`VIS-005`) | FP16 cooperative-tensor accumulator ablation | `20.63 ms` | `51.14 ms` | `58.80 ms` | **DISCARD:** Slightly slower & larger numeric drift vs FP32 accum |
+| `EXP-136` (**`VIS-006` — v17.0**) | **8.8 KB in-place SMEM `BKV=64` FlashAttn + WAR-free LayerNorm (`sh_mean`/`sh_inv`) + ping-pong residual + image prefix cache** | **`20.2–21.5 ms`** | **`47.96 ms`** | **`56.91 ms`** | **PROMOTED DEFAULT (`v17.0`)**: 0.0003 exact match vs `llama.cpp` from `120×120` through `1200×1200`; reads unresized `2302×1091` charts (`6,496` patches → `1,624` tokens) at `100%` OCR accuracy in `333 ms` + `194.7 tok/s` decode + `1,690`-token warm image KV cache hits; **zero text regression** (bit-exact `make test` `hash=be13d40c02262cc3`) |

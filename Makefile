@@ -1,7 +1,7 @@
 # Inkling-2-Mini Native Metal 4 Engine (Apple Silicon)
 CXX      := clang++
 CXXFLAGS := -std=c++20 -O3 -fobjc-arc -ObjC++
-FRAMEWORKS := -framework Metal -framework Foundation
+FRAMEWORKS := -framework Metal -framework Foundation -framework ImageIO -framework CoreGraphics
 
 BUILD_DIR := build
 ENGINE_SRC := engine/inkling_metal4.mm

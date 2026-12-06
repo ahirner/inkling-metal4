@@ -2,7 +2,7 @@
 
 A custom, zero-dependency C++20 / Objective-C++ / Apple Metal 4 inference engine built from scratch to push **Thinking Machines Lab's Inkling-2-Mini** (26.1B physical / 48 logical looped MoE layers + DSpark semi-autoregressive drafter) to the hardware memory-bandwidth roofline of **Apple Silicon (M5 Max)**.
 
-Through **131 structured Autoresearch experiments** and **22 full 31-task multi-reasoning evaluations (682 runs)** — including direct apples-to-apples benchmarks against both `llama.cpp` and `internet-projects/inkling2-mlx` (`v0.2.8`) on the exact same M5 Max — `InklingMetal4 v16.0` achieves:
+Through **137 structured Autoresearch experiments** and **22 full 31-task multi-reasoning evaluations (682 runs)** — including direct apples-to-apples benchmarks against both `llama.cpp` and `internet-projects/inkling2-mlx` (`v0.2.8`) on the exact same M5 Max — `InklingMetal4 v17.0` achieves:
 
 - **146.8–147.7 tok/s mean decode** (**221–230 tok/s peak** on structured code/JSON) — **4.31×–4.34×** faster than baseline `llama.cpp` (`34.05 tok/s`), **3.19×–3.21×** faster than `llama.cpp` + DSpark (`46.01 tok/s`), and **2.29×–2.30×** faster than `inkling2-mlx` 4-bit (`64.18 tok/s` plain / `63.56 tok/s` + DSpark)
 - **2,486 tok/s cold prefill on live server** (**2,531 tok/s** CLI / **2,963 tok/s** peak chunk) via **Metal 4.0 Hardware Neural Accelerators (`mpp::tensor_ops::matmul2d`)** — a **10.1× cold-prefill speedup** over `v15.6` (`~247 tok/s`), beating `inkling2-mlx`'s `2,220 tok/s` by **+12%**, and cutting 47.6K-token cold prefill from `283.6s` → **`29.9s`** (`1,592 tok/s`)
@@ -10,7 +10,8 @@ Through **131 structured Autoresearch experiments** and **22 full 31-task multi-
 - **92.9% core accuracy (26/28) with 0/31 degenerate outputs** — beating both `llama.cpp` (`24/28 = 85.7%`, `2` degens) and `inkling2-mlx` 4-bit (`25/28 = 89.3%`, `1` degen), hitting **6/6 Coding**, **6/6 Math**, **4/4 IFEval**, **4/4 Long-Context**, **3/3 Agentic Tool Calling**, **11/11 `low`-effort**, and **7/8 `high`-effort** (and `v14.5` option reaches **27/28 = 96.4%** at `136.0 tok/s` / `171.1s`)
 - **529.7 GB/s achieved MoE bandwidth** — **99.1%** of Apple M5 Max's measured `534.6 GB/s` DRAM peak via 128B-aligned interleaved split `NVFP4A` and 100%-lane tail-packing
 - **262,144-token context + 3-tier exact prefix KV cache** (`4.8 ms` cached TTFT on 1.1K prompts, `398 ms` on 49.5K long-context turns — **75×** faster even than our 29.9s NAX cold prefill)
-- **Drop-in OpenAI-compatible server** supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, `reasoning_effort` (`none`/`low`/`high`), and tool calling
+- **Native zero-dependency Metal 4.0 NAX Vision (`mmproj`)** — encodes `640×640` images in **`20–21 ms`**, `1280×720` in **`56.9 ms`**, and unresized `2302×1091` charts (`6,496` patches) in **`333 ms`** with `0.0003` numerical parity vs. `llama.cpp`, full OpenAI `image_url` / `input_image` support, content-hashed multi-turn image KV caching, and **zero impact** on text prefill or decode
+- **Drop-in OpenAI-compatible server** supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, vision (`--mmproj`), `reasoning_effort` (`none`/`low`/`high`), and tool calling
 
 > **Deep Dive:** Read the full engineering story, architecture diagrams, kernel roofline math, negative results, and fair Apple Silicon ecosystem comparison in **[`docs/TECHNICAL_WRITEUP.md`](docs/TECHNICAL_WRITEUP.md)**.
 
@@ -100,6 +101,7 @@ Leaving all 48 native `NVFP4` MoE expert tensors untouched while quantizing only
 python3 scripts/metal4_server.py \
   --model models/inkling-surg-q4_0-outq4_0.gguf \
   --dspark models/dspark-surg-q4.gguf \
+  --mmproj /path/to/mmproj-F16.gguf \
   --port 8002 --ctx 262144 \
   --nvfp4a --top-k 8 --moe-v12-mode 1 --moe-draft-k 2 \
   --n-draft 7 --tau -1 --tree-thresh 1.5 --tree-b-k 1 \
@@ -155,6 +157,7 @@ make charts
 │   ├── v15_vq_tables.metal       # Rademacher sign tables for 64-pt Hadamard rotation
 │   ├── v15_fast_dense.metal      # Fused DSpark k_add_rms_multi + 2-tile 8×16 MMA experiments
 │   ├── v16_prefill_kernels.metal # Metal 4.0 Neural Accelerator (mpp::tensor_ops::matmul2d) prefill & FlashAttn
+│   ├── v17_vision_kernels.metal  # Native Metal 4.0 NAX 23-layer ViT vision encoder (640x640 in 20ms)
 │   └── tok_bridge.cpp            # 28-line GGUF tokenizer FFI bridge
 ├── scripts/
 │   ├── metal4_server.py          # Zero-dep OpenAI Chat + Responses API server (SSE, tool calls)
@@ -167,8 +170,8 @@ make charts
 │   ├── thorough_eval.py          # 31-task multi-reasoning benchmark (6 domains × 3 efforts)
 │   └── baseline_reference.json   # Baseline outputs & reference metrics
 ├── results/                      # All 130+ checked-in JSON benchmark & 31-task eval logs
-├── results.tsv                   # Append-only 131-experiment Autoresearch ledger
-├── EXPERIMENTS.md                # Full narrative lab notebook (EXP-000 → EXP-130)
+├── results.tsv                   # Append-only 137-experiment Autoresearch ledger
+├── EXPERIMENTS.md                # Full narrative lab notebook (EXP-000 → EXP-136)
 └── program.md                    # Autoresearch specification, roofline math, & tracks
 ```
 
