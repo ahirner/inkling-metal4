@@ -13,7 +13,7 @@ Through **137 structured Autoresearch experiments** and **22 full 31-task multi-
 - **Native zero-dependency Metal 4.0 NAX Vision (`mmproj`)** — encodes `640×640` images in **`20–21 ms`**, `1280×720` in **`56.9 ms`**, and unresized `2302×1091` charts (`6,496` patches) in **`333 ms`** with `0.0003` numerical parity vs. `llama.cpp`, full OpenAI `image_url` / `input_image` support, content-hashed multi-turn image KV caching, and **zero impact** on text prefill or decode
 - **100% standalone, drop-in OpenAI-compatible server** — zero external dependencies (includes a built-in pure-Python GGUF byte-level BPE tokenizer with 100% bit-exact parity against `llama.cpp` at `1.18M tok/s`), supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, vision (`--mmproj`), `reasoning_effort` (`none`/`low`/`high`), and tool calling
 
-> **Deep Dive:** Read the full engineering story, architecture diagrams, kernel roofline math, negative results, and fair Apple Silicon ecosystem comparison in **[`docs/TECHNICAL_WRITEUP.md`](docs/TECHNICAL_WRITEUP.md)**.
+> **Technical Specification:** See **[`docs/SPEC.md`](docs/SPEC.md)** for the full architecture, memory layout, Metal 4 NAX prefill/vision specs, API reference, and empirically measured quality boundaries.
 
 ![Quality vs Speed Pareto Frontier on Apple M5 Max](docs/assets/01_pareto_frontier.png)
 
@@ -36,7 +36,7 @@ Evaluated apples-to-apples on the 31-task multi-reasoning benchmark ([`bench/tho
 | `InklingMetal4 v15.6` (`Core-12 HAD64-Q2U_S16`, 3 bpw)* | 23/28 (82.1%) | 5/8 | 2 | 158.31 tok/s | 265.5 | 186.5s | 3.25× |
 | `InklingMetal4 v12.1` (`All-24 Q2 + Asym1 + d=3.25`)* | 0/28 (0.0%) | 0/8 | 20 | 339.82 tok/s | 430.9 | 194.8s | *(collapsed)* |
 
-*\*Included for scientific transparency: aggressive sub-4-bit MoE quantization or Top-1 draft routing pushes raw throughput up to 9.5–10× on short prompts but degrades multi-step reasoning — see [Section 5 of the Technical Write-Up](docs/TECHNICAL_WRITEUP.md#5-what-didnt-work--and-the-10x-mirage).*
+*\*Included for scientific transparency: aggressive sub-4-bit MoE quantization or Top-1 draft routing pushes raw throughput up to 9.5–10× on short prompts but degrades multi-step reasoning — see [Section 7 of the Technical Specification](docs/SPEC.md#7-known-constraints--quality-boundaries).*
 
 ### Industry-Standard Benchmark Sanity Check (`effort=low`, `max_tokens=2048`)
 
@@ -136,7 +136,7 @@ make charts
 ├── LICENSE                       # MIT License
 ├── README.md                     # Project overview & quick start
 ├── docs/
-│   ├── TECHNICAL_WRITEUP.md      # Deep technical write-up with architecture diagrams & graphs
+│   ├── SPEC.md                   # Engineering specification sheet (architecture, kernels, API, benchmarks)
 │   └── assets/                   # Publication-grade charts generated from results/
 ├── engine/
 │   ├── inkling_metal4.mm         # C++20 / ObjC++ Metal 4 host runtime, scheduler, KV cache, C API

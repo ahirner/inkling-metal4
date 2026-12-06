@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate publication-grade PNG charts for docs/TECHNICAL_WRITEUP.md and README.md.
+"""Generate publication-grade PNG charts for README.md and docs/assets/.
 
 Reads directly from verified results/eval_v2_*.json files so every plotted point
 is 100% reproducible from checked-in benchmark artifacts.
