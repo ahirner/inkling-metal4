@@ -1,4 +1,4 @@
-# Inkling-2-Mini Metal 4 Engine (`inkling-optimized`)
+# Inkling-2-Mini Metal 4 Engine (`inkling-metal4`)
 
 A custom, zero-dependency C++20 / Objective-C++ / Apple Metal 4 inference engine built from scratch to push **Thinking Machines Lab's Inkling-2-Mini** (26.1B physical / 48 logical looped MoE layers + DSpark semi-autoregressive drafter) to the hardware memory-bandwidth roofline of **Apple Silicon (M5 Max)**.
 
@@ -56,9 +56,9 @@ To verify that our optimizations do not degenerate on standard public benchmarks
 ## Quick Start
 
 ### Requirements
-- **Hardware:** Apple Silicon Mac (M1/M2/M3/M4/M5; tested on M5 Max 128 GB; ≥ 32 GB Unified Memory recommended for 32K+ context, ≥ 64 GB for 262K context)
-- **Software:** macOS with Xcode Command Line Tools (`clang++`, Metal framework) and Python 3.10+ (standard library only for the server; `matplotlib` + `numpy` only if regenerating charts)
-- **Models:** Inkling-2-Mini GGUF + DSpark draft GGUF (e.g., from `unsloth/Inkling-2-Mini-GGUF`)
+- **Hardware:** Apple Silicon Mac (tested on **Apple M5 Max 128 GB**; Metal 4.0 Hardware Neural Accelerator kernels in `v16.0`/`v17.0` target M5-series / `MTLGPUFamilyApple10`, with ≥ 32 GB Unified Memory recommended for 32K+ context and ≥ 64 GB for 262K context)
+- **Software:** macOS 26+ with Xcode Command Line Tools (`clang++`, Metal 4, `ImageIO`, `CoreGraphics`) and Python 3.10+ (standard library only for the server; `matplotlib` + `numpy` only if regenerating charts)
+- **Models:** Inkling-2-Mini GGUF, DSpark draft GGUF, and optional `mmproj-F16.gguf` vision projector (e.g., from `unsloth/Inkling-2-Mini-GGUF`)
 
 ### 1. Build the Native Metal 4 Engine
 ```bash
@@ -168,6 +168,7 @@ make charts
 ├── bench/
 │   ├── eval_harness.py           # Immutable 4-prompt throughput & quality smoke harness
 │   ├── thorough_eval.py          # 31-task multi-reasoning benchmark (6 domains × 3 efforts)
+│   ├── standard_evals.py         # Public GSM8K, HumanEval (pass@1), and MMLU-Pro harness
 │   └── baseline_reference.json   # Baseline outputs & reference metrics
 ├── results/                      # All 130+ checked-in JSON benchmark & 31-task eval logs
 ├── results.tsv                   # Append-only 137-experiment Autoresearch ledger
