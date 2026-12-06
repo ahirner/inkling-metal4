@@ -22,6 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gguf_tokenizer import GGUFBpeTokenizer
 
 TOK_EOT = 199999
 TOK_MSG_USER = 200000
@@ -395,16 +398,11 @@ class Metal4Runtime:
         self.max_ctx = max_ctx
         self.has_vision = False
         self.img_embed_cache: OrderedDict = OrderedDict()
-        tok_path = ROOT / "build/libtok_bridge.dylib"
         eng_path = ROOT / "build/libinkling_metal4.dylib"
         if not eng_path.is_file():
             raise FileNotFoundError(f"Missing {eng_path}. Build the native engine first with: make")
-        if not tok_path.is_file():
-            raise FileNotFoundError(f"Missing {tok_path}. Build the tokenizer bridge with: make tok-bridge LLAMA_DIR=/path/to/llama.cpp")
-        self.tok_lib = ctypes.CDLL(str(tok_path))
-        self.tok_lib.tok_open.restype = ctypes.c_void_p
-        self.tok_lib.tok_encode.restype = ctypes.c_int32
-        self.tok_lib.tok_piece.restype = ctypes.c_int32
+
+        self.tok = GGUFBpeTokenizer(model_path)
 
         self.eng_lib = ctypes.CDLL(str(eng_path))
         self.eng_lib.inkling_create.restype = ctypes.c_void_p
@@ -412,10 +410,6 @@ class Metal4Runtime:
         self.eng_lib.inkling_load_vision.restype = ctypes.c_int
         self.eng_lib.inkling_encode_image_bytes.restype = ctypes.c_int
         self.eng_lib.inkling_generate_multimodal.restype = ctypes.c_int
-
-        self.tok_h = ctypes.c_void_p(self.tok_lib.tok_open(model_path.encode()))
-        if not self.tok_h.value:
-            raise RuntimeError(f"Failed to load tokenizer from {model_path}")
 
         self.eng_h = ctypes.c_void_p(self.eng_lib.inkling_create(
             model_path.encode(),
@@ -485,7 +479,6 @@ class Metal4Runtime:
             if rc_v != 0:
                 raise RuntimeError(f"Failed to load vision mmproj from {mmproj_path}")
             self.has_vision = True
-        self.piece_buf = ctypes.create_string_buffer(256)
 
     def encode_image_cached(self, img_bytes: bytes) -> tuple[int, bytes, int, float]:
         """Encode image bytes on Metal 4 NAX ViT (cached by content hash for instant multi-turn hits).
@@ -589,21 +582,10 @@ class Metal4Runtime:
         return rc, total_vis_ms
 
     def encode(self, text: str) -> list[int]:
-        b = text.encode("utf-8")
-        cap = max(256, len(b) + 64)
-        arr = (ctypes.c_int32 * cap)()
-        n = self.tok_lib.tok_encode(self.tok_h, b, len(b), arr, cap)
-        if n < 0:
-            cap = -n + 16
-            arr = (ctypes.c_int32 * cap)()
-            n = self.tok_lib.tok_encode(self.tok_h, b, len(b), arr, cap)
-        return list(arr[:n])
+        return self.tok.encode(text)
 
     def decode_piece(self, tid: int) -> bytes:
-        n = self.tok_lib.tok_piece(self.tok_h, ctypes.c_int32(tid), self.piece_buf, 256, 0)
-        if n <= 0:
-            return b""
-        return self.piece_buf.raw[:n]
+        return self.tok.decode_piece(tid)
 
 
 def _make_timings(stats: InklingGenStats) -> dict:

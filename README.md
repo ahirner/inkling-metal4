@@ -11,7 +11,7 @@ Through **137 structured Autoresearch experiments** and **22 full 31-task multi-
 - **529.7 GB/s achieved MoE bandwidth** — **99.1%** of Apple M5 Max's measured `534.6 GB/s` DRAM peak via 128B-aligned interleaved split `NVFP4A` and 100%-lane tail-packing
 - **262,144-token context + 3-tier exact prefix KV cache** (`4.8 ms` cached TTFT on 1.1K prompts, `398 ms` on 49.5K long-context turns — **75×** faster even than our 29.9s NAX cold prefill)
 - **Native zero-dependency Metal 4.0 NAX Vision (`mmproj`)** — encodes `640×640` images in **`20–21 ms`**, `1280×720` in **`56.9 ms`**, and unresized `2302×1091` charts (`6,496` patches) in **`333 ms`** with `0.0003` numerical parity vs. `llama.cpp`, full OpenAI `image_url` / `input_image` support, content-hashed multi-turn image KV caching, and **zero impact** on text prefill or decode
-- **Drop-in OpenAI-compatible server** supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, vision (`--mmproj`), `reasoning_effort` (`none`/`low`/`high`), and tool calling
+- **100% standalone, drop-in OpenAI-compatible server** — zero external dependencies (includes a built-in pure-Python GGUF byte-level BPE tokenizer with 100% bit-exact parity against `llama.cpp` at `1.18M tok/s`), supporting `/v1/chat/completions`, `/v1/responses` (Codex), streaming SSE, vision (`--mmproj`), `reasoning_effort` (`none`/`low`/`high`), and tool calling
 
 > **Deep Dive:** Read the full engineering story, architecture diagrams, kernel roofline math, negative results, and fair Apple Silicon ecosystem comparison in **[`docs/TECHNICAL_WRITEUP.md`](docs/TECHNICAL_WRITEUP.md)**.
 
@@ -66,12 +66,7 @@ make
 ```
 This compiles:
 - `build/inkling_metal4` — standalone CLI engine & GPU profiler
-- `build/libinkling_metal4.dylib` — shared library loaded by the HTTP server
-
-To also build the 28-line GGUF tokenizer FFI bridge (`build/libtok_bridge.dylib`) used by `scripts/metal4_server.py`, point `LLAMA_DIR` at a built `llama.cpp` checkout:
-```bash
-make tok-bridge LLAMA_DIR=/path/to/llama.cpp
-```
+- `build/libinkling_metal4.dylib` — shared library loaded by the standalone HTTP server (zero external C/C++/Python dependencies; the server reads the GGUF tokenizer directly via `scripts/gguf_tokenizer.py`)
 
 ### 2. Prepare Surgically Quantized GGUFs (Optional, Recommended)
 Leaving all 48 native `NVFP4` MoE expert tensors untouched while quantizing only the uncompressed `BF16` dense projections (`attn_*`, `loop_*`, `output.weight`) to `Q4_0` reduces target footprint from `22.87 GB` → `14.94 GB` with higher accuracy than baseline:
@@ -137,7 +132,7 @@ make charts
 
 ```text
 .
-├── Makefile                      # Builds CLI, shared dylib, tokenizer bridge, and charts
+├── Makefile                      # Builds standalone CLI, shared dylib, and charts
 ├── LICENSE                       # MIT License
 ├── README.md                     # Project overview & quick start
 ├── docs/
@@ -157,10 +152,10 @@ make charts
 │   ├── v15_vq_tables.metal       # Rademacher sign tables for 64-pt Hadamard rotation
 │   ├── v15_fast_dense.metal      # Fused DSpark k_add_rms_multi + 2-tile 8×16 MMA experiments
 │   ├── v16_prefill_kernels.metal # Metal 4.0 Neural Accelerator (mpp::tensor_ops::matmul2d) prefill & FlashAttn
-│   ├── v17_vision_kernels.metal  # Native Metal 4.0 NAX 23-layer ViT vision encoder (640x640 in 20ms)
-│   └── tok_bridge.cpp            # 28-line GGUF tokenizer FFI bridge
+│   └── v17_vision_kernels.metal  # Native Metal 4.0 NAX 23-layer ViT vision encoder (640x640 in 20ms)
 ├── scripts/
-│   ├── metal4_server.py          # Zero-dep OpenAI Chat + Responses API server (SSE, tool calls)
+│   ├── metal4_server.py          # Zero-dep OpenAI Chat + Responses API server (SSE, vision, tool calls)
+│   ├── gguf_tokenizer.py         # Standalone zero-dep GGUF byte-level BPE tokenizer (bit-exact vs llama.cpp)
 │   ├── quantize_models.sh        # Reproducible surgical Q4_0 quantization recipe
 │   ├── generate_charts.py        # Reproducible chart generator reading results/eval_v2_*.json
 │   ├── run_thorough_suite.py     # Multi-profile 31-task evaluation runner
