@@ -72,6 +72,20 @@ class InklingGenStats(ctypes.Structure):
     ]
 
 
+SSE_KEEPALIVE_S = 15.0
+
+
+def next_token_or_keepalive(tok_q: "queue.Queue", wfile):
+    """Next queued token id (None ends the stream). While none arrives, as during a long prefill,
+    writes an SSE comment every SSE_KEEPALIVE_S so clients' body timeouts (Node fetch: 300 s) do not fire."""
+    while True:
+        try:
+            return tok_q.get(timeout=SSE_KEEPALIVE_S)
+        except queue.Empty:
+            wfile.write(b": keepalive\n\n")
+            wfile.flush()
+
+
 TOKEN_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_void_p)
 
 
@@ -693,6 +707,9 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 self._handle_chat_completions(req)
             elif self.path.startswith("/v1/responses"):
                 self._handle_responses(req)
+            elif self.path.startswith("/tokenize"):
+                # llama.cpp-compatible: {"content": str} -> {"tokens": [int]}
+                self._send_json(200, {"tokens": rt.tok.encode(str(req.get("content", "")))})
             else:
                 self._send_json(404, {"error": {"message": "not found"}})
 
@@ -754,7 +771,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
 
                 def writer_loop():
                     while True:
-                        tid = tok_q.get()
+                        tid = next_token_or_keepalive(tok_q, self.wfile)
                         if tid is None:
                             break
                         evs = parser.feed(tid, rt.decode_piece)
@@ -901,7 +918,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
 
                 def writer_loop():
                     while True:
-                        tid = tok_q.get()
+                        tid = next_token_or_keepalive(tok_q, self.wfile)
                         if tid is None:
                             break
                         for ev in parser.feed(tid, rt.decode_piece):
