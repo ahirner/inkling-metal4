@@ -3825,7 +3825,13 @@ public:
     }
 
     // Zero-cost N-gram suffix lookup in prompt + generated history (tries n=4, 3, 2)
-    static uint32_t ngramDraft(const std::vector<int32_t>& hist, uint32_t max_k, int32_t* out) {
+    struct NgramProposal { int32_t toks[16]; uint32_t k = 0, match_len = 3; };
+    static NgramProposal ngramPropose(const std::vector<int32_t>& hist, uint32_t max_k) {
+        NgramProposal p;
+        p.k = ngramDraft(hist, max_k, p.toks, &p.match_len);
+        return p;
+    }
+    static uint32_t ngramDraft(const std::vector<int32_t>& hist, uint32_t max_k, int32_t* out, uint32_t* match_len = nullptr) {
         size_t n = hist.size();
         if (n < 4) return 0;
         for (size_t ng = 5; ng >= 3; --ng) {
@@ -3842,7 +3848,7 @@ public:
                         out[k] = hist[pos + ng + k];
                         k++;
                     }
-                    if (k > 0) return k;
+                    if (k > 0) { if (match_len) *match_len = (uint32_t)ng; return k; }
                 }
             }
         }
@@ -4038,8 +4044,11 @@ public:
     struct DraftCalibration {
         static constexpr int N_BUCKETS = 10;  // margin buckets of width 1, the last one open-ended
         float accept[N_BUCKETS], seen[N_BUCKETS];
-        float ngram_accept[MAX_B], ngram_seen[MAX_B];  // n-gram draft j accepted, given drafts < j were
+        // n-gram draft j matches the emitted token given drafts < j did, per suffix match length 3, 4 or 5. Learned
+        // from every proposal, verified or not, against the tokens the step emitted.
+        float ngram_accept[3][MAX_B], ngram_seen[3][MAX_B];
         float draft_ms = 6.0f, verify_ms[MAX_B + 1];
+        float dspark_tokens_per_ms = 0.05f;  // realized by DSpark-drafted steps, drafter time included
         static int bucket(float margin) { return std::min(N_BUCKETS - 1, std::max(0, int(margin))); }
         DraftCalibration() {
             for (int b = 0; b < N_BUCKETS; ++b) {
@@ -4047,18 +4056,25 @@ public:
                 seen[b] = 8.0f;
             }
             for (uint32_t n = 0; n <= MAX_B; ++n) verify_ms[n] = 20.0f + 2.0f * n;
-            for (uint32_t j = 0; j < MAX_B; ++j) { ngram_accept[j] = 0.6f; ngram_seen[j] = 8.0f; }
+            for (auto& row : ngram_accept) std::fill(std::begin(row), std::end(row), 0.6f);
+            for (auto& row : ngram_seen) std::fill(std::begin(row), std::end(row), 8.0f);
         }
-        void observeNgram(uint32_t j, bool accepted) {
-            ngram_seen[j] = std::min(ngram_seen[j] + 1.0f, 400.0f);
-            ngram_accept[j] += ((accepted ? 1.0f : 0.0f) - ngram_accept[j]) / ngram_seen[j];
+        void observeNgram(const NgramProposal& p, const int32_t* emitted, size_t n_emitted) {
+            float* acc = ngram_accept[p.match_len - 3]; float* seen_n = ngram_seen[p.match_len - 3];
+            for (uint32_t j = 0; j < std::min<size_t>(std::min<uint32_t>(p.k, MAX_B), n_emitted); ++j) {
+                const bool ok = p.toks[j] == emitted[j];
+                seen_n[j] = std::min(seen_n[j] + 1.0f, 400.0f);
+                acc[j] += ((ok ? 1.0f : 0.0f) - acc[j]) / seen_n[j];
+                if (!ok) break;
+            }
         }
-        // How many of k_avail n-gram drafts to verify (0: a plain one-token step).
-        uint32_t ngramDrafts(uint32_t k_avail) const {
+        // How many of the proposal's drafts to verify: 0 unless some count beats baseline_tokens_per_ms.
+        uint32_t ngramDrafts(const NgramProposal& p, float baseline_tokens_per_ms) const {
+            const float* acc = ngram_accept[p.match_len - 3];
             uint32_t best_k = 0;
-            float best_rate = 1.0f / verify_ms[1], e_len = 1.0f, prod_p = 1.0f;
-            for (uint32_t k = 1; k <= std::min<uint32_t>(k_avail, MAX_B - 1); ++k) {
-                prod_p *= ngram_accept[k - 1];
+            float best_rate = baseline_tokens_per_ms, e_len = 1.0f, prod_p = 1.0f;
+            for (uint32_t k = 1; k <= std::min<uint32_t>(p.k, MAX_B - 1); ++k) {
+                prod_p *= acc[k - 1];
                 e_len += prod_p;
                 if (e_len / verify_ms[1 + k] > best_rate) { best_rate = e_len / verify_ms[1 + k]; best_k = k; }
             }
@@ -4071,6 +4087,7 @@ public:
         }
         static void track(float& ema, double ms) { ema += 0.1f * (float(ms) - ema); }
     } draft_cal;
+    struct PhaseProfile { double wall = 0, gpu = 0; int n = 0; } prof_draft, prof_verify[MAX_B + 1];
 
     void pickCalibratedDraftPlan(uint32_t max_k, uint32_t draft_b_k, const float* margins, const int32_t* drafts,
                                  const int32_t* drafts_b, uint32_t& out_ka, uint32_t& out_kb, bool& out_tree) const {
@@ -4358,13 +4375,16 @@ public:
                     std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count());
             };
             while (n_gen < max_tokens) {
-                int32_t drafts[16];
-                uint32_t k_use = ngramDraft(hist, std::min<uint32_t>(cfg_n_draft > 0 ? cfg_n_draft : 4, ng_lim), drafts);
-                if (calibrated) k_use = draft_cal.ngramDrafts(k_use);
+                const NgramProposal ng = ngramPropose(hist, std::min<uint32_t>(cfg_n_draft > 0 ? cfg_n_draft : 4, ng_lim));
+                const int32_t* drafts = ng.toks;
+                const uint32_t k_use = calibrated ? draft_cal.ngramDrafts(ng, 1.0f / draft_cal.verify_ms[1]) : ng.k;
+                const size_t hist_before = hist.size();
                 if (k_use == 0) {
                     int32_t tok = hist.back(), nxt = 0;
                     timed([&] { forwardBatch(&tok, 1, &nxt, true, false); }, 1);
-                    if (!emit_one(nxt)) break;
+                    const bool more = emit_one(nxt);
+                    if (calibrated) draft_cal.observeNgram(ng, hist.data() + hist_before, hist.size() - hist_before);
+                    if (!more) break;
                 } else {
                     uint32_t pos_anchor = cur_pos;
                     int32_t vin[16]; vin[0] = hist.back();
@@ -4377,10 +4397,10 @@ public:
                         if (!emit_one(drafts[n_match])) { stop = true; n_match++; break; }
                         n_match++;
                     }
-                    for (uint32_t j = 0; j < std::min(n_match + 1, k_use); ++j) draft_cal.observeNgram(j, j < n_match);
                     if (!stop && n_gen < max_tokens) {
                         if (!emit_one(vout[n_match])) stop = true;
                     }
+                    if (calibrated) draft_cal.observeNgram(ng, hist.data() + hist_before, hist.size() - hist_before);
                     draft_n += (int32_t)k_use; draft_acc += (int32_t)n_match;
                     uint32_t n_commit = n_match + 1;
                     if (n_commit < k_use + 1) rollbackConvStates(n_commit - 1);
@@ -4420,16 +4440,23 @@ public:
             bool next_from_ngram = false;
             uint32_t next_ng_k = 0;
             uint32_t next_k_avail = max_k;
-            if (cfg_ngram) {
-                next_ng_k = ngramDraft(hist, ng_lim, drafts);
-                next_from_ngram = (next_ng_k >= 3);
-            }
+            NgramProposal next_ng;
+            // Sets next_ng, next_ng_k and next_from_ngram, and on an n-gram step its drafts.
+            auto propose_ngram = [&]() {
+                next_ng = ngramPropose(hist, ng_lim);
+                next_ng_k = (cfg_tau <= -2.0f) ? draft_cal.ngramDrafts(next_ng, draft_cal.dspark_tokens_per_ms) : next_ng.k;
+                next_from_ngram = (cfg_tau <= -2.0f) ? next_ng_k > 0 : next_ng_k >= 3;
+                if (next_from_ngram) std::copy(next_ng.toks, next_ng.toks + next_ng_k, drafts);
+            };
+            if (cfg_ngram) propose_ngram();
             dsparkInjectAndDraft(0, 0, hist.back(), cur_pos, next_from_ngram ? 0 : max_k, drafts, margins, -1,
                                  next_from_ngram ? 0 : draft_b_k, drafts_b, margins_b);
             if (!next_from_ngram) maybe_chain_wave2(next_k_avail);
             while (n_gen < max_tokens) {
                 uint32_t pos_anchor = cur_pos;
                 bool from_ngram = next_from_ngram;
+                const NgramProposal step_ng = next_ng;
+                const size_t hist_before = hist.size();
                 uint32_t k_a = 0, k_b = 0, branch_b_start = 0;
                 bool use_tree = false;
                 if (from_ngram) {
@@ -4461,8 +4488,10 @@ public:
                 bool use_rel = (cfg_accept_delta > 0.0f || cfg_conf_boost > 0.0f) && !from_ngram && cfg_inv_temp == 0.0f;
                 auto tv0 = std::chrono::high_resolution_clock::now();
                 forwardBatch(vin, B_run, vout, true, true, use_rel ? mvals : nullptr, use_rel ? dvals : nullptr, branch_b_start);
-                DraftCalibration::track(draft_cal.verify_ms[B_run],
-                    std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tv0).count());
+                const double verify_wall = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tv0).count();
+                { double w = verify_wall;
+                  DraftCalibration::track(draft_cal.verify_ms[B_run], w);
+                  prof_verify[B_run].wall += w; prof_verify[B_run].gpu += last_gpu_ms; prof_verify[B_run].n++; }
                 uint32_t n_match = 0; bool stop = false;
                 auto scap = [](float x) { return 30.0f * std::tanh(x / 30.0f); };
                 auto would_repeat_trigram = [&](int32_t cand) -> bool {
@@ -4536,7 +4565,10 @@ public:
                     const uint32_t chain_accepted = (compact_src_b > 0) ? 0u : n_match;
                     for (uint32_t j = 0; j < std::min<uint32_t>(chain_accepted + 1, k_a); ++j)
                         draft_cal.observe(margins[j], j < chain_accepted);
+                    draft_cal.dspark_tokens_per_ms += 0.05f *
+                        (float(n_commit) / (draft_cal.draft_ms + float(verify_wall)) - draft_cal.dspark_tokens_per_ms);
                 }
+                if (cfg_ngram && cfg_tau <= -2.0f) draft_cal.observeNgram(step_ng, hist.data() + hist_before, hist.size() - hist_before);
                 cur_pos = pos_anchor + n_commit;
                 if (stop) {
                     if (cfg_prefix_cache) {
@@ -4549,15 +4581,15 @@ public:
                     break;
                 }
                 next_from_ngram = false; next_ng_k = 0; next_k_avail = max_k;
-                if (cfg_ngram) {
-                    next_ng_k = ngramDraft(hist, ng_lim, drafts);
-                    next_from_ngram = (next_ng_k >= 3);
-                }
+                if (cfg_ngram) propose_ngram();
                 auto td0 = std::chrono::high_resolution_clock::now();
                 dsparkInjectAndDraft(n_commit, pos_anchor, hist.back(), cur_pos, next_from_ngram ? 0 : max_k, drafts, margins, rb_idx,
                                      next_from_ngram ? 0 : draft_b_k, drafts_b, margins_b, compact_src_b, compact_count);
-                if (!next_from_ngram) DraftCalibration::track(draft_cal.draft_ms,
-                    std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count());
+                if (!next_from_ngram) {
+                    double w = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+                    DraftCalibration::track(draft_cal.draft_ms, w);
+                    prof_draft.wall += w; prof_draft.gpu += last_gpu_ms; prof_draft.n++;
+                }
                 if (!next_from_ngram) maybe_chain_wave2(next_k_avail);
             }
         }
@@ -4572,6 +4604,14 @@ public:
         } else {
             live_tokens.clear();
             live_dspark_synced = false;
+        }
+        if (getenv("INKLING_PROF")) {
+            auto line = [](const char* name, PhaseProfile& p) {
+                if (p.n) fprintf(stderr, "prof %s n=%d wall %.2f gpu %.2f ms\n", name, p.n, p.wall / p.n, p.gpu / p.n);
+                p = PhaseProfile{};
+            };
+            line("draft", prof_draft);
+            for (uint32_t b = 1; b <= MAX_B; ++b) { char nm[16]; snprintf(nm, sizeof nm, "verify B%u", b); line(nm, prof_verify[b]); }
         }
         auto td1 = std::chrono::high_resolution_clock::now();
         if (st) {
