@@ -1600,6 +1600,7 @@ kernel void k_lm_head_q4a_smemX256(
     device int32_t*     p_id  [[buffer(4)]],
     constant uint&      V     [[buffer(5)]],
     constant uint&      D     [[buffer(6)]],
+    constant SampleParams& sp [[buffer(7)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort tid  [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]],
@@ -1658,7 +1659,10 @@ kernel void k_lm_head_q4a_smemX256(
                 v += simd_shuffle_xor(v, 4);
                 v += simd_shuffle_xor(v, 2);
                 v += simd_shuffle_xor(v, 1);
-                if (c_loc == 0 && v > best_v[bt]) { best_v[bt] = v; best_i[bt] = int32_t(row); }
+                if (c_loc == 0) {
+                    float s = sample_score(v, sp, bt, row);
+                    if (s > best_v[bt]) { best_v[bt] = s; best_i[bt] = int32_t(row); }
+                }
             }
         }
     }

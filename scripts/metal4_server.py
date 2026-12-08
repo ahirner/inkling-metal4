@@ -12,6 +12,7 @@ import ctypes
 import hashlib
 import json
 import queue
+import random
 import sys
 import threading
 import time
@@ -424,6 +425,7 @@ class Metal4Runtime:
         self.eng_lib.inkling_load_vision.restype = ctypes.c_int
         self.eng_lib.inkling_encode_image_bytes.restype = ctypes.c_int
         self.eng_lib.inkling_generate_multimodal.restype = ctypes.c_int
+        self.eng_lib.inkling_set_sampling.restype = ctypes.c_int
 
         self.eng_h = ctypes.c_void_p(self.eng_lib.inkling_create(
             model_path.encode(),
@@ -525,10 +527,17 @@ class Metal4Runtime:
             self.img_embed_cache.popitem(last=False)
         return nt, raw_bytes, h64, float(vis_ms.value)
 
-    def prepare_and_generate(self, segments: list, max_tokens: int, cache_prompt: bool,
+    def set_sampling(self, temperature: float):
+        """Temperature sampling (0: greedy) with a fresh seed; call under self.lock."""
+        rc = self.eng_lib.inkling_set_sampling(
+            self.eng_h, ctypes.c_float(temperature), ctypes.c_uint32(random.getrandbits(32)))
+        if rc != 0:
+            raise ValueError(f"temperature {temperature} is not supported by this model's output head")
+
+    def prepare_and_generate(self, segments: list, max_tokens: int, temperature: float, cache_prompt: bool,
                              on_tok, stats: InklingGenStats) -> tuple[int, float]:
         """Prepare text or multimodal prompt and run engine generation under self.lock.
-        Returns (rc, total_vision_ms). Raises ValueError on bad image or context overflow.
+        Returns (rc, total_vision_ms). Raises ValueError on bad image, context overflow or unsupported sampling.
         """
         has_img = any(k == "image" for k, _ in segments)
         if not has_img:
@@ -537,6 +546,7 @@ class Metal4Runtime:
                 raise ValueError(f"Prompt length {len(prompt_ids)} exceeds max_ctx {self.max_ctx}")
             p_arr = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)
             with self.lock:
+                self.set_sampling(temperature)
                 self.eng_lib.inkling_set_cache(self.eng_h, ctypes.c_int(1 if cache_prompt else 0))
                 rc = self.eng_lib.inkling_generate(
                     self.eng_h, p_arr, len(prompt_ids), max_tokens,
@@ -585,6 +595,7 @@ class Metal4Runtime:
             all_emb = b"".join(embed_chunks)
             e_buf = (ctypes.c_char * len(all_emb)).from_buffer_copy(all_emb)
 
+            self.set_sampling(temperature)
             self.eng_lib.inkling_set_cache(self.eng_h, ctypes.c_int(1 if cache_prompt else 0))
             rc = self.eng_lib.inkling_generate_multimodal(
                 self.eng_h, p_arr, k_arr, s_arr,
@@ -716,6 +727,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
         def _handle_chat_completions(self, req: dict):
             messages = req.get("messages", [])
             max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 2048)
+            temperature = float(req.get("temperature") or 0.0)
             stream = bool(req.get("stream", False))
             effort = (req.get("chat_template_kwargs") or {}).get("reasoning_effort", req.get("reasoning_effort"))
             tools = req.get("tools")
@@ -792,7 +804,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     return 0
 
                 try:
-                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, temperature, cache_prompt, on_tok, stats)
                 except ValueError as exc:
                     tok_q.put(None)
                     wt.join()
@@ -845,7 +857,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                     return 0
 
                 try:
-                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                    rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, temperature, cache_prompt, on_tok, stats)
                 except ValueError as exc:
                     self._send_json(400, {"error": {"message": str(exc)}})
                     return
@@ -885,6 +897,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
         def _handle_responses(self, req: dict):
             messages, effort, tools = _responses_to_messages(req)
             max_tokens = int(req.get("max_output_tokens") or req.get("max_tokens") or 4096)
+            temperature = float(req.get("temperature") or 0.0)
             stream = bool(req.get("stream", False))
             try:
                 segments = format_inkling_segments(messages, effort=effort, tools=tools, allow_images=rt.has_vision)
@@ -945,7 +958,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                         tok_q.put(toks[i])
                     return 0
 
-                rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                rt.prepare_and_generate(segments, max_tokens, temperature, cache_prompt, on_tok, stats)
                 tok_q.put(None)
                 wt.join()
                 for ev in parser.finish_flush():
@@ -991,7 +1004,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
                 return 0
 
             try:
-                rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, cache_prompt, on_tok, stats)
+                rc, vis_ms = rt.prepare_and_generate(segments, max_tokens, temperature, cache_prompt, on_tok, stats)
             except ValueError as exc:
                 self._send_json(400, {"error": {"message": str(exc)}})
                 return
@@ -1023,7 +1036,7 @@ def make_handler(rt: Metal4Runtime, alias: str):
     return Handler
 
 
-def main():
+def arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--dspark", default="")
@@ -1057,10 +1070,12 @@ def main():
     ap.add_argument("--tau", type=float, default=0.0)
     ap.add_argument("--ngram", action="store_true")
     ap.add_argument("--alias", default="inkling-2-mini")
-    args = ap.parse_args()
+    return ap
 
+
+def runtime_from_args(args: argparse.Namespace) -> Metal4Runtime:
     tk_pass = tuple(int(x) for x in args.top_k_pass.split(",")) if args.top_k_pass else (0, 0, 0)
-    rt = Metal4Runtime(
+    return Metal4Runtime(
         args.model, args.dspark, args.ctx, args.n_draft, args.top_k, args.n_passes, args.tau, args.ngram,
         args.moe_q2, args.attn_q2, args.top_k_core, args.accept_delta, tk_pass,
         args.moe_pool, args.moe_asym, args.skip_p1_moe, args.dspark_lm_q2, args.lm_q2, args.conf_boost,
@@ -1068,7 +1083,12 @@ def main():
         args.tree_thresh, args.tree_b_k, args.dspark_q2, args.nvfp4a, args.moe_vq, args.chain_thresh,
         args.mmproj,
     )
-    srv = ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
+
+
+def main():
+    args = arg_parser().parse_args()
+    rt = runtime_from_args(args)
+    srv =ThreadingHTTPServer((args.host, args.port), make_handler(rt, args.alias))
     print(
         f"InklingMetal4 v17.0 server ready on http://{args.host}:{args.port}/v1 "
         f"(ctx={args.ctx}, nvfp4a={args.nvfp4a}, vision={rt.has_vision}, top_k={args.top_k}, v12={args.moe_v12_mode}/{args.moe_draft_k}, "

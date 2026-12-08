@@ -24,6 +24,7 @@ struct ConvParams { uint32_t C, B, has_dyn, n_heads; float out_scale; uint32_t b
 struct QKVRParams { uint32_t B, pos0, is_swa, kv_capacity; float qk_clip, rel_clip, eps, log_floor, log_alpha; uint32_t branch_b_start = 0; };
 struct AttnParams { uint32_t pos0, is_swa, swa_window, kv_capacity, rel_extent; float kq_scale; uint32_t branch_b_start = 0; };
 struct SplitAttnParams { uint32_t pos0, is_swa, swa_window, kv_capacity, rel_extent, n_splits; float kq_scale; uint32_t branch_b_start = 0; };
+struct SampleParams { float inv_temp; uint32_t seed, pos0, branch_b_start; };  // see sample_score in v8_kernels.metal
 struct MoeParams  { uint32_t D, FF, has_scale, top_k; float situ_beta, situ_lbeta; };
 struct DSparkRopeParams { uint32_t pos0, n_heads, kv_cap, is_swa, store_cache; float freq_base; };
 struct DSparkAttnParams { uint32_t pos_anchor, B, is_swa, swa_window, kv_cap; float kq_scale; };
@@ -293,6 +294,8 @@ public:
     float    cfg_moe_mass_thresh = 0.85f;
     uint32_t cfg_n_passes = 3, cfg_n_draft = 4;
     float    cfg_tau = 0.0f, cfg_accept_delta = 0.0f, cfg_conf_boost = 0.0f;
+    float    cfg_inv_temp = 0.0f;  // 0: greedy argmax; otherwise 1/T of Gumbel-max sampling in the LM head
+    uint32_t cfg_seed = 0;
     float    cfg_tree_thresh = 0.0f, cfg_chain_thresh = 0.0f;
     uint32_t cfg_tree_b_k = 2;
     uint32_t cfg_pref_chunk = 640;
@@ -2947,6 +2950,8 @@ public:
                         [enc setBuffer:b_ffn_x offset:last_x_off atIndex:2];
                         [enc setBuffer:b_pval offset:0 atIndex:3]; [enc setBuffer:b_pid offset:0 atIndex:4];
                         [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&d_val length:4 atIndex:6];
+                        SampleParams sp{cfg_inv_temp, cfg_seed, cur_pos + B - 1, 0};
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     } else {
                         id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_q4
@@ -2978,6 +2983,8 @@ public:
                     [enc setBuffer:b_ffn_x offset:0 atIndex:2];
                     [enc setBuffer:b_pval offset:0 atIndex:3]; [enc setBuffer:b_pid offset:0 atIndex:4];
                     [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&d_val length:4 atIndex:6];
+                    SampleParams sp{cfg_inv_temp, cfg_seed, cur_pos, branch_b_start};
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else if (B == 1) {
                     id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_q4
@@ -3688,6 +3695,8 @@ public:
                 [enc setBuffer:b_ffn_x offset:0 atIndex:2];
                 [enc setBuffer:b_pval offset:0 atIndex:3]; [enc setBuffer:b_pid offset:0 atIndex:4];
                 [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&d_val length:4 atIndex:6];
+                SampleParams sp{};
+                [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (B == 1) {
                 id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_q4 : (output_w.type == GGML_TYPE_Q8_0) ? p_lm_q8 : p_lm_bf16;
@@ -4082,6 +4091,62 @@ public:
 
     std::vector<float> last_vis_embeds;
 
+    // Switches the LM-head argmax to Gumbel-max sampling at `temperature` (0: greedy). Q4A output head only.
+    void setSampling(float temperature, uint32_t seed) {
+        if (temperature > 0.0f && (!output_w.has_q4a || cfg_lm_q2))
+            throw std::runtime_error("temperature sampling needs the Q4A output head (Q4_0 output.weight, no --lm-q2)");
+        cfg_inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
+        cfg_seed = seed;
+    }
+
+    // Teacher-forced replay of a recorded conversation, shaped like serving it: runs of context tokens
+    // (sampled[i] == 0) go through prefill chunks, runs of sampled tokens through verification batches of
+    // `verify_b` rows with the same MoE routing as speculative verification. out_argmax[i] is the greedy
+    // prediction for token i+1 (-1 where a prefill row has no logits); out_gap[i] is
+    // softcap(logit[toks[i+1]]) - softcap(max logit), 0 when toks[i+1] is the argmax (NaN where unknown).
+    void scoreReplay(const int32_t* toks, const uint8_t* sampled, int n, uint32_t verify_b,
+                     int32_t* out_argmax, float* out_gap) {
+        if ((uint32_t)n + 8u >= full_ctx) throw std::runtime_error("replay exceeds engine max_ctx");
+        verify_b = std::max<uint32_t>(1, std::min<uint32_t>(verify_b, MAX_B));
+        auto scap = [](float x) { return 30.0f * std::tanh(x / 30.0f); };
+        std::fill(out_argmax, out_argmax + n, -1);
+        std::fill(out_gap, out_gap + n, NAN);
+        reset();
+        const int pref_chunk = (int)effectivePrefChunk();
+        int32_t outs[PREF_MAX_B];
+        float mvals[MAX_B], dvals[MAX_B];
+        for (int i = 0; i < n; ) {
+            int end = i;
+            while (end < n && (sampled[end] != 0) == (sampled[i] != 0)) ++end;
+            if (sampled[i]) {
+                for (int i0 = i; i0 < end; i0 += (int)verify_b) {
+                    uint32_t B = (uint32_t)std::min<int>((int)verify_b, end - i0);
+                    forwardBatch(toks + i0, B, outs, true, true, mvals, dvals);
+                    for (uint32_t b = 0; b < B; ++b) {
+                        out_argmax[i0 + b] = outs[b];
+                        if (i0 + (int)b + 1 >= n) continue;
+                        if (outs[b] == toks[i0 + b + 1]) out_gap[i0 + b] = 0.0f;
+                        else if (b + 1 < B) out_gap[i0 + b] = scap(dvals[b]) - scap(mvals[b]);
+                    }
+                }
+            } else {
+                int rem = end - i, n_ch = (rem + pref_chunk - 1) / pref_chunk;
+                for (int i0 = i; i0 < end; ) {
+                    uint32_t B = (uint32_t)std::min<int>((rem + n_ch - 1) / n_ch, end - i0);
+                    forwardBatch(toks + i0, B, outs, true, false);
+                    int last = i0 + (int)B - 1;
+                    out_argmax[last] = outs[B - 1];
+                    if (B <= MAX_B) for (uint32_t b = 0; b + 1 < B; ++b) out_argmax[i0 + b] = outs[b];
+                    for (int j = i0; j <= last && j + 1 < n; ++j)
+                        if (out_argmax[j] == toks[j + 1]) out_gap[j] = 0.0f;
+                    i0 += (int)B;
+                }
+            }
+            i = end;
+        }
+        reset();
+    }
+
     void generateStream(const int32_t* prompt_tokens, int n_prompt, int max_tokens,
                         int32_t eos_id, int32_t eot_id, TokenCB cb, void* ud, GenStats* st,
                         const float* img_embeds = nullptr, int n_img_embeds = 0,
@@ -4122,7 +4187,7 @@ public:
             }
             if (ckpt_prompt.valid && ckpt_prompt.dspark_synced == use_ds && prefix_match(ckpt_prompt.tokens)) {
                 int len = (int)ckpt_prompt.tokens.size();
-                if ((len < n_prompt || (len == n_prompt && ckpt_prompt.has_next_tok)) && len > best_len) {
+                if ((len < n_prompt || (len == n_prompt && ckpt_prompt.has_next_tok && cfg_inv_temp == 0.0f)) && len > best_len) {
                     best_src = 2;
                     best_len = len;
                 }
@@ -4314,7 +4379,7 @@ public:
                 for (uint32_t j = 0; j < k_b; ++j) vin[branch_b_start + j] = drafts_b[j];
                 int32_t vout[16]; float mvals[16], dvals[16];
                 // NEVER apply relaxed acceptance to N-gram drafts (prevents echo feedback loops)!
-                bool use_rel = (cfg_accept_delta > 0.0f || cfg_conf_boost > 0.0f) && !from_ngram;
+                bool use_rel = (cfg_accept_delta > 0.0f || cfg_conf_boost > 0.0f) && !from_ngram && cfg_inv_temp == 0.0f;
                 forwardBatch(vin, B_run, vout, true, true, use_rel ? mvals : nullptr, use_rel ? dvals : nullptr, branch_b_start);
                 uint32_t n_match = 0; bool stop = false;
                 auto scap = [](float x) { return 30.0f * std::tanh(x / 30.0f); };
@@ -4546,6 +4611,25 @@ int inkling_generate_multimodal(void* h, const int32_t* prompt_tokens, const int
         return 0;
     } catch (const std::exception& e) {
         fprintf(stderr, "inkling_generate_multimodal failed: %s\n", e.what());
+        return -1;
+    }
+}
+int inkling_set_sampling(void* h, float temperature, uint32_t seed) {
+    try {
+        ((InklingMetal4Engine*)h)->setSampling(temperature, seed);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "inkling_set_sampling failed: %s\n", e.what());
+        return -1;
+    }
+}
+int inkling_score_replay(void* h, const int32_t* toks, const uint8_t* sampled, int n, uint32_t verify_b,
+                         int32_t* out_argmax, float* out_gap) {
+    try {
+        ((InklingMetal4Engine*)h)->scoreReplay(toks, sampled, n, verify_b, out_argmax, out_gap);
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "inkling_score_replay failed: %s\n", e.what());
         return -1;
     }
 }

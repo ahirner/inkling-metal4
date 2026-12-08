@@ -276,6 +276,26 @@ kernel void k_fused_qkv_batch_q4a(
 // ============================================================================
 // 4. Q4A LM Head (B=1 and Batched FC_B=2..8) + Q4A DSpark BaseLogits!
 // ============================================================================
+// Temperature sampling through the LM-head argmax (Gumbel-max): with inv_temp > 0 each logit becomes
+// softcap(logit) / T plus Gumbel noise keyed by (seed, position of the predicted token, vocab id). The argmax is
+// then a sample of softmax(softcap(logits) / T), and every row predicting the same position draws the same
+// sample, so exact-match verification of drafts stays lossless. inv_temp == 0 keeps the plain argmax.
+struct SampleParams { float inv_temp; uint seed; uint pos0; uint branch_b_start; };
+
+static inline uint lowbias32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+static inline float sample_score(float logit, constant SampleParams& sp, uint row_b, uint vocab_id) {
+    if (sp.inv_temp == 0.0f) return logit;
+    const bool in_branch = sp.branch_b_start > 0 && row_b >= sp.branch_b_start;
+    const uint row_pos = in_branch ? sp.pos0 + 1 + (row_b - sp.branch_b_start) : sp.pos0 + row_b;
+    const uint h = lowbias32(vocab_id ^ lowbias32((row_pos + 1) ^ lowbias32(sp.seed)));
+    const float u = (float(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return 30.0f * precise::tanh(logit / 30.0f) * sp.inv_temp - precise::log(-precise::log(u));
+}
+
 kernel void k_lm_head_q4a_b1(
     device const uint4* W_qs  [[buffer(0)]],
     device const half*  W_d   [[buffer(1)]],
@@ -284,6 +304,7 @@ kernel void k_lm_head_q4a_b1(
     device int32_t*     p_id  [[buffer(4)]],
     constant uint&      V     [[buffer(5)]],
     constant uint&      D     [[buffer(6)]],
+    constant SampleParams& sp [[buffer(7)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg   [[simdgroup_index_in_threadgroup]])
@@ -304,7 +325,10 @@ kernel void k_lm_head_q4a_b1(
                               half4(x4[4]),half4(x4[5]),half4(x4[6]),half4(x4[7]));
         }
         float v = simd_sum(acc);
-        if (lane == 0 && v > best_v) { best_v = v; best_i = int32_t(row); }
+        if (lane == 0) {
+            float s = sample_score(v, sp, 0, row);
+            if (s > best_v) { best_v = s; best_i = int32_t(row); }
+        }
     }
     threadgroup float sh_v[4]; threadgroup int32_t sh_i[4];
     if (lane == 0) { sh_v[sg] = best_v; sh_i[sg] = best_i; }
