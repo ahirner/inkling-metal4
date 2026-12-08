@@ -27,6 +27,27 @@ struct block_nvfp4 {
     uint8_t qs[32];
 };
 
+// Temperature sampling through the LM-head argmax (Gumbel-max): with inv_temp > 0 each logit becomes
+// softcap(logit) / T plus Gumbel noise keyed by (seed, position of the predicted token, vocab id). The argmax is
+// then a sample of softmax(softcap(logits) / T), and every row predicting the same position draws the same
+// sample, so exact-match verification of drafts stays lossless. inv_temp == 0 keeps the plain argmax.
+struct SampleParams { float inv_temp; uint seed; uint pos0; uint branch_b_start; };
+
+static inline uint lowbias32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+
+static inline float sample_score(float logit, constant SampleParams& sp, uint row_b, uint vocab_id) {
+    if (sp.inv_temp == 0.0f) return logit;
+    const bool in_branch = sp.branch_b_start > 0 && row_b >= sp.branch_b_start;
+    const uint row_pos = in_branch ? sp.pos0 + 1 + (row_b - sp.branch_b_start) : sp.pos0 + row_b;
+    const uint h = lowbias32(vocab_id ^ lowbias32((row_pos + 1) ^ lowbias32(sp.seed)));
+    // 23 bits keep u inside (0, 1) in float32: with 24, the top value 1 - 2^-25 rounds to 1 and the noise to +inf.
+    const float u = (float(h >> 9) + 0.5f) * (1.0f / 8388608.0f);
+    return 30.0f * precise::tanh(logit / 30.0f) * sp.inv_temp - precise::log(-precise::log(u));
+}
+
 static inline float bf16_to_f32(uint16_t b) {
     return as_type<float>(uint32_t(b) << 16);
 }

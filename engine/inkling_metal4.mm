@@ -3307,6 +3307,8 @@ public:
 
                 // Sequential Folded Rank-256 Markov Head (0.06 ms/step from SLC!!)
                 uint32_t n_tgs = (V_UNPAD + 511) / 512;
+                // Coupled drafting: the drafter samples with the target's noise for the same positions.
+                const SampleParams draft_sp{cfg_inv_temp, cfg_seed, pos_anchor, 0};
                 uint32_t bk = (out_drafts_b && draft_b_k > 0) ? std::min<uint32_t>(draft_b_k, draft_k) : 0u;
                 for (uint32_t s = 0; s < draft_k; ++s) {
                     [enc setComputePipelineState:p_ds_rnn_pack];
@@ -3339,6 +3341,7 @@ public:
                     [enc setBuffer:ds_pval offset:0 atIndex:3];
                     [enc setBuffer:ds_pid offset:0 atIndex:4];
                     [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&s length:4 atIndex:6];
+                    [enc setBytes:&draft_sp length:sizeof(draft_sp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                     [enc setComputePipelineState:p_ds_fold_am2];
@@ -3379,6 +3382,7 @@ public:
                         [enc setBuffer:ds_pval offset:0 atIndex:3];
                         [enc setBuffer:ds_pid offset:0 atIndex:4];
                         [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&s length:4 atIndex:6];
+                        [enc setBytes:&draft_sp length:sizeof(draft_sp) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                         [enc setComputePipelineState:p_ds_fold_am2];
@@ -3805,6 +3809,8 @@ public:
                     [enc setBuffer:ds_M_q4 offset:0 atIndex:0]; [enc setBuffer:ds_base_logits offset:0 atIndex:1];
                     [enc setBuffer:ds_rnn_latent offset:0 atIndex:2]; [enc setBuffer:ds_pval offset:0 atIndex:3];
                     [enc setBuffer:ds_pid offset:0 atIndex:4]; [enc setBytes:&v_val length:4 atIndex:5]; [enc setBytes:&s length:4 atIndex:6];
+                    const SampleParams greedy{};
+                    [enc setBytes:&greedy length:sizeof(greedy) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     [enc setComputePipelineState:p_ds_fold_am2];
                     [enc setBuffer:ds_pval offset:0 atIndex:0]; [enc setBuffer:ds_pid offset:0 atIndex:1];

@@ -1740,6 +1740,7 @@ kernel void k_dspark_folded_argmax_stage1(
     device int32_t*          p_id   [[buffer(4)]],
     constant uint&           V      [[buffer(5)]],
     constant uint&           step   [[buffer(6)]],
+    constant SampleParams&   sp     [[buffer(7)]], // draft step s predicts position pos0 + 1 + s, like target row s
     uint tgp  [[threadgroup_position_in_grid]],
     uint tid  [[thread_index_in_threadgroup]])
 {
@@ -1775,7 +1776,7 @@ kernel void k_dspark_folded_argmax_stage1(
         part += simd_shuffle_xor(part, 2);
         part += simd_shuffle_xor(part, 4);
         if (blk == 0) {
-            float total = float(base_s[row]) + part;
+            float total = sample_score(float(base_s[row]) + part, sp, step, row);
             if (total > best_v) { sec_v = best_v; sec_i = best_i; best_v = total; best_i = int32_t(row); }
             else if (total > sec_v) { sec_v = total; sec_i = int32_t(row); }
         }
