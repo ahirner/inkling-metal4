@@ -618,18 +618,28 @@ public:
             L.ffn_down_scale = ref(p + "ffn_down_exps.scale", false);
         }
 
-        const float* l_res = (const float*)gguf.tensor_ptr("loop_res_query.weight");
-        const float* l_kv  = (const float*)gguf.tensor_ptr("loop_kv_res_query.weight");
-        const char* names[4] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
+        // Two GGUF layouts with byte-identical loop tensors: Unsloth's `inkling2` (global res queries,
+        // loop_{attn,k,v,mlp}_*) and mainline llama.cpp's `inkling2_loop` (per-block loop_msg_query
+        // already in [res(2i), kv(2i), kv(2i+1), res(2i+1)] order, loop_{q,k,v,ffn}_ctrl_*).
+        const bool mainline_layout = !gguf.has_tensor("loop_res_query.weight");
+        const float* l_res = mainline_layout ? nullptr : (const float*)gguf.tensor_ptr("loop_res_query.weight");
+        const float* l_kv  = mainline_layout ? nullptr : (const float*)gguf.tensor_ptr("loop_kv_res_query.weight");
+        const char* unsloth_names[4]  = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
+        const char* mainline_names[4] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"};
+        const char* const* names = mainline_layout ? mainline_names : unsloth_names;
         for (uint32_t i = 0; i < CORE_END - CORE_START; ++i) {
             uint32_t ip = CORE_START + i;
             std::string p = "blk." + std::to_string(ip) + ".";
             loops[i].msg_query = allocBuf(4 * D * sizeof(float));
             float* dst = (float*)loops[i].msg_query.contents;
-            std::memcpy(dst + 0*D, l_res + (2*i+0)*D, D * sizeof(float));
-            std::memcpy(dst + 1*D, l_kv  + (2*i+0)*D, D * sizeof(float));
-            std::memcpy(dst + 2*D, l_kv  + (2*i+1)*D, D * sizeof(float));
-            std::memcpy(dst + 3*D, l_res + (2*i+1)*D, D * sizeof(float));
+            if (mainline_layout) {
+                std::memcpy(dst, gguf.tensor_ptr(p + "loop_msg_query.weight"), 4 * D * sizeof(float));
+            } else {
+                std::memcpy(dst + 0*D, l_res + (2*i+0)*D, D * sizeof(float));
+                std::memcpy(dst + 1*D, l_kv  + (2*i+0)*D, D * sizeof(float));
+                std::memcpy(dst + 2*D, l_kv  + (2*i+1)*D, D * sizeof(float));
+                std::memcpy(dst + 3*D, l_res + (2*i+1)*D, D * sizeof(float));
+            }
             for (int c = 0; c < 4; ++c) {
                 loops[i].down[c]   = ref(p + names[c] + "down.weight");
                 loops[i].gain[c]   = ref(p + names[c] + "gain.weight");
