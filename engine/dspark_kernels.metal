@@ -1294,6 +1294,115 @@ kernel void k_dspark_attn(
     }
 }
 
+// Split-K variant of k_dspark_attn for long contexts: threadgroup (h, b, c) folds the cached keys of chunk c into an
+// unnormalized partial (max score, sum of weights, weighted values); k_dspark_attn_combine merges the chunks and
+// the block's own keys.
+struct DSparkAttnSplitParams {
+    uint p_start;
+    uint p_end;
+    uint is_swa;
+    uint kv_cap;
+    uint chunk;
+    uint n_chunks;
+    uint B;
+    float kq_scale;
+};
+constant uint DSPARK_ATTN_PART_STRIDE = 132;  // max, sum, 2 pad, 128 values
+
+// 8 lanes per key (16 dimensions each), so a simdgroup folds 4 keys per iteration.
+kernel void k_dspark_attn_split(
+    device const float* Q       [[buffer(0)]],
+    device const half*  K_cache [[buffer(1)]],
+    device const half*  V_cache [[buffer(2)]],
+    device float*       part    [[buffer(3)]],
+    constant DSparkAttnSplitParams& p [[buffer(4)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg   [[simdgroup_index_in_threadgroup]])
+{
+    const uint h = tgp.x, b = tgp.y, c = tgp.z, hk = h / 3;
+    const uint k0 = p.p_start + c * p.chunk, k1 = min(k0 + p.chunk, p.p_end);
+    const ushort grp = lane / 8, sub = lane % 8;
+    device const float4* qp = (device const float4*)(Q + (uint64_t(b) * 24 + h) * 128 + sub * 16);
+    const float4 q0 = qp[0] * p.kq_scale, q1 = qp[1] * p.kq_scale, q2 = qp[2] * p.kq_scale, q3 = qp[3] * p.kq_scale;
+    float m = -1e30f, l = 0.0f;
+    float4 o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (uint kp = k0 + sg * 4 + grp; kp < k1; kp += 16) {
+        const uint slot = p.is_swa ? (kp % p.kv_cap) : kp;
+        device const half4* kr = (device const half4*)(K_cache + (uint64_t(slot) * 8 + hk) * 128 + sub * 16);
+        float s = dot(q0, float4(kr[0])) + dot(q1, float4(kr[1])) + dot(q2, float4(kr[2])) + dot(q3, float4(kr[3]));
+        s += simd_shuffle_xor(s, 1); s += simd_shuffle_xor(s, 2); s += simd_shuffle_xor(s, 4);
+        const float m_new = max(m, s), alpha = exp(m - m_new), beta = exp(s - m_new);
+        l = l * alpha + beta;
+        device const half4* vr = (device const half4*)(V_cache + (uint64_t(slot) * 8 + hk) * 128 + sub * 16);
+        o0 = o0 * alpha + float4(vr[0]) * beta; o1 = o1 * alpha + float4(vr[1]) * beta;
+        o2 = o2 * alpha + float4(vr[2]) * beta; o3 = o3 * alpha + float4(vr[3]) * beta;
+        m = m_new;
+    }
+    for (ushort off = 8; off <= 16; off <<= 1) {  // merge the 4 key groups of the simdgroup
+        const float m_o = simd_shuffle_xor(m, off), l_o = simd_shuffle_xor(l, off);
+        const float4 p0 = simd_shuffle_xor(o0, off), p1 = simd_shuffle_xor(o1, off);
+        const float4 p2 = simd_shuffle_xor(o2, off), p3 = simd_shuffle_xor(o3, off);
+        const float m_new = max(m, m_o), a = exp(m - m_new), a_o = exp(m_o - m_new);
+        l = l * a + l_o * a_o;
+        o0 = o0 * a + p0 * a_o; o1 = o1 * a + p1 * a_o; o2 = o2 * a + p2 * a_o; o3 = o3 * a + p3 * a_o;
+        m = m_new;
+    }
+    threadgroup float sh_m[4], sh_l[4];
+    threadgroup float4 sh_o[4][8][4];
+    if (lane < 8) {
+        if (lane == 0) { sh_m[sg] = m; sh_l[sg] = l; }
+        sh_o[sg][sub][0] = o0; sh_o[sg][sub][1] = o1; sh_o[sg][sub][2] = o2; sh_o[sg][sub][3] = o3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < 8) {
+        const float m_all = max(max(sh_m[0], sh_m[1]), max(sh_m[2], sh_m[3]));
+        const float w0 = exp(sh_m[0] - m_all), w1 = exp(sh_m[1] - m_all), w2 = exp(sh_m[2] - m_all), w3 = exp(sh_m[3] - m_all);
+        device float* out = part + ((uint64_t(b) * 24 + h) * p.n_chunks + c) * DSPARK_ATTN_PART_STRIDE;
+        if (lane == 0) { out[0] = m_all; out[1] = sh_l[0]*w0 + sh_l[1]*w1 + sh_l[2]*w2 + sh_l[3]*w3; }
+        device float4* oo = (device float4*)(out + 4 + sub * 16);
+        for (ushort i = 0; i < 4; ++i)
+            oo[i] = sh_o[0][sub][i]*w0 + sh_o[1][sub][i]*w1 + sh_o[2][sub][i]*w2 + sh_o[3][sub][i]*w3;
+    }
+}
+
+kernel void k_dspark_attn_combine(
+    device const float* Q       [[buffer(0)]],
+    device const float* K_blk   [[buffer(1)]],
+    device const float* V_blk   [[buffer(2)]],
+    device const float* part    [[buffer(3)]],
+    device float*       O       [[buffer(4)]],
+    constant DSparkAttnSplitParams& p [[buffer(5)]],
+    uint2 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tgp.x, b = tgp.y, hk = h / 3;
+    float4 qv = *(device const float4*)(Q + (uint64_t(b) * 24 + h) * 128 + lane * 4) * p.kq_scale;
+    float m = -1e30f, l = 0.0f;
+    float4 o = float4(0.0f);
+    device const float* parts = part + (uint64_t(b) * 24 + h) * p.n_chunks * DSPARK_ATTN_PART_STRIDE;
+    for (uint c = 0; c < p.n_chunks; ++c) {
+        device const float* pc = parts + c * DSPARK_ATTN_PART_STRIDE;
+        float pm = pc[0];
+        float m_new = max(m, pm);
+        float alpha = exp(m - m_new), beta = exp(pm - m_new);
+        l = l * alpha + pc[1] * beta;
+        o = o * alpha + *(device const float4*)(pc + 4 + lane * 4) * beta;
+        m = m_new;
+    }
+    for (uint kb = 0; kb < p.B; ++kb) {
+        float4 kv = *(device const float4*)(K_blk + (uint64_t(kb) * 8 + hk) * 128 + lane * 4);
+        float score = simd_sum(dot(qv, kv));
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new), beta = exp(score - m_new);
+        l = l * alpha + beta;
+        float4 vv = *(device const float4*)(V_blk + (uint64_t(kb) * 8 + hk) * 128 + lane * 4);
+        o = o * alpha + vv * beta;
+        m = m_new;
+    }
+    *(device float4*)(O + (uint64_t(b) * 24 + h) * 128 + lane * 4) = o / l;
+}
+
 kernel void k_swiglu_mul(
     device const float* gate [[buffer(0)]],
     device const float* up   [[buffer(1)]],

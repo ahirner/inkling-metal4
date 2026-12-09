@@ -238,6 +238,9 @@ public:
 
     // DSpark pipelines
     id<MTLComputePipelineState> p_ds_mix, p_ds_rope, p_ds_attn, p_swiglu, p_add_ip, p_ds_mask;
+    id<MTLComputePipelineState> p_ds_attn_split, p_ds_attn_combine;
+    static constexpr uint32_t DS_ATTN_SPLIT_MIN = 1024, DS_ATTN_MAX_CHUNKS = 64, DS_ATTN_PART_STRIDE = 132;
+    id<MTLBuffer> ds_attn_part;
     id<MTLComputePipelineState> p_ds_qkv_q4a_fc, p_ds_ffn_gu_q4a_fc;
     id<MTLComputePipelineState> p_ds_qkv_q2_mma128, p_ds_ffn_gu_q2_mma128, p_gemm_q2s32_mma128[9], p_ds_base_q2_mma128[8];
     id<MTLComputePipelineState> p_fold_q8, p_fold_q4, p_fold_bf16, p_q8_to_q4, p_bf16_to_q4;
@@ -557,6 +560,8 @@ public:
         p_ds_mix       = makePSO(lib, @"k_dspark_mix_features");
         p_ds_rope      = makePSO(lib, @"k_dspark_qk_norm_rope");
         p_ds_attn      = makePSO(lib, @"k_dspark_attn");
+        p_ds_attn_split   = makePSO(lib, @"k_dspark_attn_split");
+        p_ds_attn_combine = makePSO(lib, @"k_dspark_attn_combine");
         p_swiglu       = makePSO(lib, @"k_swiglu_mul");
         p_add_ip       = makePSO(lib, @"k_add_inplace");
         p_ds_mask      = makePSO(lib, @"k_dspark_build_mask");
@@ -1179,6 +1184,7 @@ public:
         ds_b_k          = allocBuf(MAX_B * HKV * HD * sizeof(float));
         ds_b_v          = allocBuf(MAX_B * HKV * HD * sizeof(float));
         ds_b_ao         = allocBuf(MAX_B * H * HD * sizeof(float));
+        ds_attn_part    = allocBuf(size_t(MAX_B) * H * DS_ATTN_MAX_CHUNKS * DS_ATTN_PART_STRIDE * sizeof(float));
         ds_b_wo         = allocBuf(MAX_B * D * sizeof(float));
         ds_b_g          = allocBuf(MAX_B * DS_FF * sizeof(float));
         ds_b_u          = allocBuf(MAX_B * DS_FF * sizeof(float));
@@ -3223,12 +3229,31 @@ public:
 
                     uint32_t ds_kv_end = (kv_len_override > 0) ? kv_len_override : pos_anchor;
                     DSparkAttnParams dap{ds_kv_end, B, L.is_swa ? 1u : 0u, SWA_WIN, L.is_swa ? swa_cap : full_ctx, 1.0f / std::sqrt(float(HD))};
-                    [enc setComputePipelineState:p_ds_attn];
-                    [enc setBuffer:ds_b_q offset:0 atIndex:0]; [enc setBuffer:ds_b_k offset:0 atIndex:1];
-                    [enc setBuffer:ds_b_v offset:0 atIndex:2]; [enc setBuffer:ds_k_cache[il] offset:0 atIndex:3];
-                    [enc setBuffer:ds_v_cache[il] offset:0 atIndex:4]; [enc setBuffer:ds_b_ao offset:0 atIndex:5];
-                    [enc setBytes:&dap length:sizeof(dap) atIndex:6];
-                    [enc dispatchThreadgroups:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    const uint32_t attn_start = (L.is_swa && ds_kv_end >= SWA_WIN) ? ds_kv_end - SWA_WIN + 1 : 0;
+                    if (ds_kv_end - attn_start > DS_ATTN_SPLIT_MIN) {
+                        const uint32_t n_keys = ds_kv_end - attn_start;
+                        const uint32_t chunk = std::max<uint32_t>(256u, (n_keys + DS_ATTN_MAX_CHUNKS - 1) / DS_ATTN_MAX_CHUNKS);
+                        const uint32_t n_chunks = (n_keys + chunk - 1) / chunk;
+                        struct { uint32_t p_start, p_end, is_swa, kv_cap, chunk, n_chunks, B; float kq_scale; } sp{
+                            attn_start, ds_kv_end, dap.is_swa, dap.kv_cap, chunk, n_chunks, B, dap.kq_scale};
+                        [enc setComputePipelineState:p_ds_attn_split];
+                        [enc setBuffer:ds_b_q offset:0 atIndex:0]; [enc setBuffer:ds_k_cache[il] offset:0 atIndex:1];
+                        [enc setBuffer:ds_v_cache[il] offset:0 atIndex:2]; [enc setBuffer:ds_attn_part offset:0 atIndex:3];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(H, B, n_chunks) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc setComputePipelineState:p_ds_attn_combine];
+                        [enc setBuffer:ds_b_q offset:0 atIndex:0]; [enc setBuffer:ds_b_k offset:0 atIndex:1];
+                        [enc setBuffer:ds_b_v offset:0 atIndex:2]; [enc setBuffer:ds_attn_part offset:0 atIndex:3];
+                        [enc setBuffer:ds_b_ao offset:0 atIndex:4]; [enc setBytes:&sp length:sizeof(sp) atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                    } else {
+                        [enc setComputePipelineState:p_ds_attn];
+                        [enc setBuffer:ds_b_q offset:0 atIndex:0]; [enc setBuffer:ds_b_k offset:0 atIndex:1];
+                        [enc setBuffer:ds_b_v offset:0 atIndex:2]; [enc setBuffer:ds_k_cache[il] offset:0 atIndex:3];
+                        [enc setBuffer:ds_v_cache[il] offset:0 atIndex:4]; [enc setBuffer:ds_b_ao offset:0 atIndex:5];
+                        [enc setBytes:&dap length:sizeof(dap) atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(H, B, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    }
 
                     encodeGemvBuf(enc, dsWeightsBuf, L.wo, ds_b_ao, 0, ds_b_wo, 0, D, H * HD, B);
                     [enc setComputePipelineState:p_add_rms_multi];
