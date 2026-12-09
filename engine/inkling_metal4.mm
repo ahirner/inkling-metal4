@@ -4635,6 +4635,10 @@ public:
                 if (p.n) fprintf(stderr, "prof %s n=%d wall %.2f gpu %.2f ms\n", name, p.n, p.wall / p.n, p.gpu / p.n);
                 p = PhaseProfile{};
             };
+            double phases = prof_draft.wall;
+            for (uint32_t b = 1; b <= MAX_B; ++b) phases += prof_verify[b].wall;
+            const double decode_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - td0).count();
+            fprintf(stderr, "prof decode %.1f ms, outside drafter and verification %.1f ms\n", decode_ms, decode_ms - phases);
             line("draft", prof_draft);
             for (uint32_t b = 1; b <= MAX_B; ++b) { char nm[16]; snprintf(nm, sizeof nm, "verify B%u", b); line(nm, prof_verify[b]); }
         }
