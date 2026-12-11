@@ -408,6 +408,7 @@ kernel void k_lm_head_batch_q8_fc(
     device int32_t*          p_id  [[buffer(3)]],
     constant uint&           V     [[buffer(4)]],
     constant uint&           D     [[buffer(5)]],
+    constant SampleParams&   sp    [[buffer(6)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg   [[simdgroup_index_in_threadgroup]])
@@ -442,7 +443,7 @@ kernel void k_lm_head_batch_q8_fc(
         }
         #pragma unroll
         for (uint bt = 0; bt < FC_B; ++bt) {
-            float v = simd_sum(acc[bt]);
+            float v = sample_score(simd_sum(acc[bt]), sp, bt, row);
             if (lane == 0 && v > best_v[bt]) { best_v[bt] = v; best_i[bt] = int32_t(row); }
         }
     }

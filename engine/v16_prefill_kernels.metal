@@ -117,9 +117,41 @@ kernel void k_f32_to_f16(
 //    - Right = sh_W [64, 64] (threadgroup half = ONLY 8 KB SMEM!)
 //    - Dest  = Y [B, M] (direct coalesced cT.store with automatic edge clipping!)
 // ============================================================================
-template<int BM_N>
-static inline void run_q4a_nax_tile(
-    device const uint4* W_qs, device const half* W_d,
+// Weight rows of 32-value blocks; dequant writes block ib of row r as 32 halves.
+struct Q4ABlocks {
+    device const uint4* qs;
+    device const half*  d;
+    uint nb;
+    inline void dequant(uint r, uint ib, threadgroup half* dst) const {
+        uint64_t idx = uint64_t(r) * nb + ib;
+        uint4 q = qs[idx]; half s = d[idx];
+        *(threadgroup half4*)(dst +  0) = u32_lo_h4(q.x, s);
+        *(threadgroup half4*)(dst +  4) = u32_lo_h4(q.y, s);
+        *(threadgroup half4*)(dst +  8) = u32_lo_h4(q.z, s);
+        *(threadgroup half4*)(dst + 12) = u32_lo_h4(q.w, s);
+        *(threadgroup half4*)(dst + 16) = u32_hi_h4(q.x, s);
+        *(threadgroup half4*)(dst + 20) = u32_hi_h4(q.y, s);
+        *(threadgroup half4*)(dst + 24) = u32_hi_h4(q.z, s);
+        *(threadgroup half4*)(dst + 28) = u32_hi_h4(q.w, s);
+    }
+};
+
+// ggml block_q8_0 read in place: half scale, then 32 int8 (34 bytes per block).
+struct Q8_0Blocks {
+    device const uchar* w;
+    uint nb;
+    inline void dequant(uint r, uint ib, threadgroup half* dst) const {
+        device const uchar* blk = w + (uint64_t(r) * nb + ib) * 34;
+        half s = *(device const half*)blk;
+        device const packed_char4* q = (device const packed_char4*)(blk + 2);
+        #pragma unroll
+        for (uint i = 0; i < 8; ++i) *(threadgroup half4*)(dst + 4 * i) = half4(char4(q[i])) * s;
+    }
+};
+
+template<int BM_N, typename Blocks>
+static inline void run_nax_tile(
+    Blocks W,
     device half* X_h, device float* Y,
     threadgroup half* sh_W,
     uint M, uint B, uint K, uint m0, uint b0, uint tid)
@@ -142,17 +174,7 @@ static inline void run_q4a_nax_tile(
     }
 
     for (uint ib0 = 0; ib0 < nb; ib0 += 2) {
-        uint64_t idx = uint64_t(rr) * nb + ib0 + w_c;
-        uint4 q = W_qs[idx]; half d = W_d[idx];
-        threadgroup half* dst = sh_W + w_r * 64 + w_c * 32;
-        *(threadgroup half4*)(dst +  0) = u32_lo_h4(q.x, d);
-        *(threadgroup half4*)(dst +  4) = u32_lo_h4(q.y, d);
-        *(threadgroup half4*)(dst +  8) = u32_lo_h4(q.z, d);
-        *(threadgroup half4*)(dst + 12) = u32_lo_h4(q.w, d);
-        *(threadgroup half4*)(dst + 16) = u32_hi_h4(q.x, d);
-        *(threadgroup half4*)(dst + 20) = u32_hi_h4(q.y, d);
-        *(threadgroup half4*)(dst + 24) = u32_hi_h4(q.z, d);
-        *(threadgroup half4*)(dst + 28) = u32_hi_h4(q.w, d);
+        W.dequant(rr, ib0 + w_c, sh_W + w_r * 64 + w_c * 32);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         auto mX = gX.slice(int(ib0 * 32), int(b0));
@@ -163,6 +185,22 @@ static inline void run_q4a_nax_tile(
     auto gY = tensor<device float, dextents<int, 2>, tensor_inline>(Y, dextents<int, 2>(int(M), int(B)));
     auto mY = gY.slice(int(m0), int(b0));
     cT.store(mY);
+}
+
+// Picks the token-tile height for the up to 64 tokens left at b0.
+template<typename Blocks>
+static inline void run_nax_tile_rows(
+    Blocks W, device half* X_h, device float* Y, threadgroup half* sh_W,
+    uint M, uint B, uint K, uint m0, uint b0, uint tid)
+{
+    const uint b_rem = min(64u, B - b0);
+    if (b_rem <= 16) {
+        run_nax_tile<16>(W, X_h, Y, sh_W, M, B, K, m0, b0, tid);
+    } else if (b_rem <= 32) {
+        run_nax_tile<32>(W, X_h, Y, sh_W, M, B, K, m0, b0, tid);
+    } else {
+        run_nax_tile<64>(W, X_h, Y, sh_W, M, B, K, m0, b0, tid);
+    }
 }
 
 kernel void k_gemm_q4a_nax(
@@ -177,16 +215,23 @@ kernel void k_gemm_q4a_nax(
     const uint m0 = tgp.x * 64;
     const uint b0 = tgp.y * 64;
     if (m0 >= p.M || b0 >= p.B) return;
-    const uint b_rem = min(64u, p.B - b0);
     threadgroup half sh_W[64 * 64]; // 8 KB!
+    run_nax_tile_rows(Q4ABlocks{W_qs, W_d, p.K >> 5}, X_h, Y, sh_W, p.M, p.B, p.K, m0, b0, tid);
+}
 
-    if (b_rem <= 16) {
-        run_q4a_nax_tile<16>(W_qs, W_d, X_h, Y, sh_W, p.M, p.B, p.K, m0, b0, tid);
-    } else if (b_rem <= 32) {
-        run_q4a_nax_tile<32>(W_qs, W_d, X_h, Y, sh_W, p.M, p.B, p.K, m0, b0, tid);
-    } else {
-        run_q4a_nax_tile<64>(W_qs, W_d, X_h, Y, sh_W, p.M, p.B, p.K, m0, b0, tid);
-    }
+kernel void k_gemm_q8_0_nax(
+    device const uchar* W   [[buffer(0)]], // ggml Q8_0 rows [M, K]
+    device half*        X_h [[buffer(1)]], // [B, K] half
+    device float*       Y   [[buffer(2)]], // [B, M] float
+    constant GemvParams& p  [[buffer(3)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]])
+{
+    const uint m0 = tgp.x * 64;
+    const uint b0 = tgp.y * 64;
+    if (m0 >= p.M || b0 >= p.B) return;
+    threadgroup half sh_W[64 * 64];
+    run_nax_tile_rows(Q8_0Blocks{W, p.K >> 5}, X_h, Y, sh_W, p.M, p.B, p.K, m0, b0, tid);
 }
 
 // ============================================================================
@@ -711,6 +756,25 @@ kernel void k_flash_attn_prefill_nax(
 // 10. Single-Dispatch Fused QKV Metal 4 NAX GEMM (eliminates 336 barriers!)
 //     Grid: (tile_start[n_mats], (B + 63)/64, 1), TG: 128 threads
 // ============================================================================
+// One threadgroup per 64 output rows of one matrix (tile_start) and 64 tokens.
+struct QKVTile { uint mat, m0, M; device half* X_h; device float* Y; };
+
+static inline bool qkv_tile(constant QKVPrefillParams& p, uint tx, device half* X_h_base,
+                            device float* Y0, device float* Y1, device float* Y2, device float* Y3,
+                            device float* Y4, device float* Y5, device float* Y6, device float* Y7, thread QKVTile& t)
+{
+    uint mat = 0;
+    while (mat + 1 < p.n_mats && tx >= p.tile_start[mat + 1]) mat++;
+    t.mat = mat;
+    t.m0  = (tx - p.tile_start[mat]) * 64;
+    t.M   = p.m_rows[mat];
+    t.X_h = X_h_base + uint64_t(p.x_idx[mat]) * p.B * p.K;
+    t.Y   = (mat == 0) ? Y0 : (mat == 1) ? Y1 : (mat == 2) ? Y2
+          : (mat == 3) ? Y3 : (mat == 4) ? Y4 : (mat == 5) ? Y5
+          : (mat == 6) ? Y6 : Y7;
+    return t.m0 < t.M;
+}
+
 kernel void k_fused_qkv_q4a_nax(
     device const uint4*       W_qs_base [[buffer(0)]],
     device const half*        W_d_base  [[buffer(1)]],
@@ -727,32 +791,37 @@ kernel void k_fused_qkv_q4a_nax(
     uint3 tgp [[threadgroup_position_in_grid]],
     uint  tid [[thread_index_in_threadgroup]])
 {
-    const uint tx = tgp.x;
     const uint b0 = tgp.y * 64;
     if (b0 >= p.B) return;
-
-    uint mat = 0;
-    while (mat + 1 < p.n_mats && tx >= p.tile_start[mat + 1]) mat++;
-    const uint m0 = (tx - p.tile_start[mat]) * 64;
-    const uint M  = p.m_rows[mat];
-    if (m0 >= M) return;
-
-    device const uint4* W_qs = W_qs_base + p.w_blk[mat];
-    device const half*  W_d  = W_d_base  + p.w_blk[mat];
-    device half*        X_h  = X_h_base  + uint64_t(p.x_idx[mat]) * p.B * p.K;
-    device float*       Y    = (mat == 0) ? Y0 : (mat == 1) ? Y1 : (mat == 2) ? Y2
-                             : (mat == 3) ? Y3 : (mat == 4) ? Y4 : (mat == 5) ? Y5
-                             : (mat == 6) ? Y6 : Y7;
-
-    const uint b_rem = min(64u, p.B - b0);
+    QKVTile t;
+    if (!qkv_tile(p, tgp.x, X_h_base, Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7, t)) return;
     threadgroup half sh_W[64 * 64];
-    if (b_rem <= 16) {
-        run_q4a_nax_tile<16>(W_qs, W_d, X_h, Y, sh_W, M, p.B, p.K, m0, b0, tid);
-    } else if (b_rem <= 32) {
-        run_q4a_nax_tile<32>(W_qs, W_d, X_h, Y, sh_W, M, p.B, p.K, m0, b0, tid);
-    } else {
-        run_q4a_nax_tile<64>(W_qs, W_d, X_h, Y, sh_W, M, p.B, p.K, m0, b0, tid);
-    }
+    Q4ABlocks W{W_qs_base + p.w_blk[t.mat], W_d_base + p.w_blk[t.mat], p.K >> 5};
+    run_nax_tile_rows(W, t.X_h, t.Y, sh_W, t.M, p.B, p.K, t.m0, b0, tid);
+}
+
+// As k_fused_qkv_q4a_nax for ggml Q8_0 weights; p.w_blk holds each matrix's byte offset in W.
+kernel void k_fused_qkv_q8_0_nax(
+    device const uchar*       W         [[buffer(0)]],
+    device half*              X_h_base  [[buffer(1)]],
+    device float*             Y0        [[buffer(2)]],
+    device float*             Y1        [[buffer(3)]],
+    device float*             Y2        [[buffer(4)]],
+    device float*             Y3        [[buffer(5)]],
+    device float*             Y4        [[buffer(6)]],
+    device float*             Y5        [[buffer(7)]],
+    device float*             Y6        [[buffer(8)]],
+    device float*             Y7        [[buffer(9)]],
+    constant QKVPrefillParams& p        [[buffer(10)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]])
+{
+    const uint b0 = tgp.y * 64;
+    if (b0 >= p.B) return;
+    QKVTile t;
+    if (!qkv_tile(p, tgp.x, X_h_base, Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7, t)) return;
+    threadgroup half sh_W[64 * 64];
+    run_nax_tile_rows(Q8_0Blocks{W + p.w_blk[t.mat], p.K >> 5}, t.X_h, t.Y, sh_W, t.M, p.B, p.K, t.m0, b0, tid);
 }
 
 // ============================================================================

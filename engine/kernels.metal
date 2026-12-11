@@ -1447,6 +1447,7 @@ kernel void k_lm_head_argmax_stage1_q8_0(
     constant uint&           V     [[buffer(4)]],
     constant uint&           D     [[buffer(5)]],
     constant uint&           B     [[buffer(6)]],
+    constant SampleParams&   sp    [[buffer(7)]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg   [[simdgroup_index_in_threadgroup]])
@@ -1466,7 +1467,7 @@ kernel void k_lm_head_argmax_stage1_q8_0(
             acc += dot_q8_block(W + uint64_t(row) * nb + ib,
                                 x4[0],x4[1],x4[2],x4[3],x4[4],x4[5],x4[6],x4[7]);
         }
-        float v = simd_sum(acc);
+        float v = sample_score(simd_sum(acc), sp, b, row);
         if (lane == 0 && v > best_v) { best_v = v; best_i = int32_t(row); }
     }
     threadgroup float sh_v[4]; threadgroup int32_t sh_i[4];

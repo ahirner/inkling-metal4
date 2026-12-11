@@ -223,6 +223,7 @@ public:
     id<MTLComputePipelineState> p_moe_uniq, p_moe_gu_dedup_nvfp4, p_moe_dn_dedup_nvfp4, p_moe_gu_dedup_nvfp4_v12, p_moe_dn_dedup_nvfp4_v12, p_moe_red8, p_moe_red8_masked;
     id<MTLComputePipelineState> p_q_nvfp4_nf3, p_moe_gu_nf3_b1, p_moe_dn_par_nf3_b1, p_moe_gu_dedup_nf3, p_moe_dn_dedup_nf3;
     id<MTLComputePipelineState> p_repack_nvfp4a_gu, p_repack_nvfp4a_dn, p_moe_gu_nvfp4a_dedup, p_moe_dn_nvfp4a_dedup;
+    id<MTLComputePipelineState> p_gemm_q8_0_nax, p_fused_qkv_q8_0_nax;
     id<MTLComputePipelineState> p_f32_to_f16, p_gemm_q4a_nax, p_fused_qkv_q4a_nax, p_loop_dn_q4a_prefill, p_loop_dn_q4a_nax, p_loop_ap_q4a_nax;
     id<MTLComputePipelineState> p_moe_prefill_group, p_moe_gather_x_half, p_moe_gu_nvfp4a_prefill, p_moe_dn_nvfp4a_prefill, p_moe_red8_packed, p_flash_attn_prefill;
     id<MTLComputePipelineState> p_shortconv_prefill, p_shortconv_save, p_mega_qkvr_prefill, p_mega_qkvr_save;
@@ -342,7 +343,7 @@ public:
         id<MTLFunction> fn = [lib newFunctionWithName:name];
         if (!fn) throw std::runtime_error(std::string("Missing kernel: ") + name.UTF8String);
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) throw std::runtime_error(std::string("PSO error: ") + err.localizedDescription.UTF8String);
+        if (!pso) throw std::runtime_error(std::string("PSO error: ") + (err.localizedDescription.UTF8String ?: "unknown Metal error"));
         return pso;
     }
 
@@ -353,7 +354,7 @@ public:
         id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:fcv error:&err];
         if (!fn) throw std::runtime_error(std::string("Missing FC kernel: ") + name.UTF8String + ": " + (err ? err.localizedDescription.UTF8String : ""));
         id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-        if (!pso) throw std::runtime_error(std::string("PSO FC error: ") + err.localizedDescription.UTF8String);
+        if (!pso) throw std::runtime_error(std::string("PSO FC error: ") + (err.localizedDescription.UTF8String ?: "unknown Metal error"));
         return pso;
     }
 
@@ -370,6 +371,7 @@ public:
         gguf.open(gguf_path, false);
 
         dev = MTLCreateSystemDefaultDevice();
+        if (!dev) throw std::runtime_error("No default Metal device is available");
         queue = [dev newCommandQueue];
         size_t aligned_len = (gguf.file_size + 16383ULL) & ~16383ULL;
         weightsBuf = [dev newBufferWithBytesNoCopy:gguf.base length:aligned_len options:MTLResourceStorageModeShared deallocator:nil];
@@ -402,18 +404,18 @@ public:
         opts.mathMode = MTLMathModeFast;
         NSError* err = nil;
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
-        if (!lib) throw std::runtime_error(std::string("Metal compile error:\n") + err.localizedDescription.UTF8String);
+        if (!lib) throw std::runtime_error(std::string("Metal compile error:\n") + (err.description.UTF8String ?: "unknown Metal error"));
 
         std::stringstream ss16; ss16 << v16pf.rdbuf();
         MTLCompileOptions* opts4 = [MTLCompileOptions new];
         opts4.languageVersion = MTLLanguageVersion4_0;
         opts4.mathMode = MTLMathModeFast;
         id<MTLLibrary> lib4 = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss16.str().c_str()] options:opts4 error:&err];
-        if (!lib4) throw std::runtime_error(std::string("Metal 4.0 v16 compile error:\n") + err.localizedDescription.UTF8String);
+        if (!lib4) throw std::runtime_error(std::string("Metal 4.0 v16 compile error:\n") + (err.localizedDescription.UTF8String ?: "unknown Metal error"));
 
         std::stringstream ss17; ss17 << v17vf.rdbuf();
         id<MTLLibrary> lib4v = [dev newLibraryWithSource:[NSString stringWithUTF8String:ss17.str().c_str()] options:opts4 error:&err];
-        if (!lib4v) throw std::runtime_error(std::string("Metal 4.0 v17 vision compile error:\n") + err.localizedDescription.UTF8String);
+        if (!lib4v) throw std::runtime_error(std::string("Metal 4.0 v17 vision compile error:\n") + (err.localizedDescription.UTF8String ?: "unknown Metal error"));
 
         p_embed_bf16   = makePSO(lib, @"k_embed_norm_bf16");
         p_embed_q8     = makePSO(lib, @"k_embed_norm_q8_0");
@@ -521,6 +523,8 @@ public:
         p_f32_to_f16            = makePSO(lib4, @"k_f32_to_f16");
         p_gemm_q4a_nax          = makePSO(lib4, @"k_gemm_q4a_nax");
         p_fused_qkv_q4a_nax     = makePSO(lib4, @"k_fused_qkv_q4a_nax");
+        p_gemm_q8_0_nax         = makePSO(lib4, @"k_gemm_q8_0_nax");
+        p_fused_qkv_q8_0_nax    = makePSO(lib4, @"k_fused_qkv_q8_0_nax");
         p_loop_dn_q4a_prefill   = makePSO(lib4, @"k_loop_down_q4a_prefill");
         p_loop_dn_q4a_nax       = makePSO(lib4, @"k_loop_down_q4a_nax");
         p_loop_ap_q4a_nax       = makePSO(lib4, @"k_loop_apply_q4a_nax");
@@ -787,7 +791,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
     }
@@ -835,7 +839,7 @@ public:
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             }
             double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
             printf("  Quantized %u MoE layers NVFP4 -> NF3_S16 (3.50 bpw, 16.33 dB SQNR) on GPU in %.1f ms\n", n_q, ms);
@@ -883,7 +887,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -933,7 +937,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         printf("  Repacked %u MoE layers -> 100%% Bit-Exact 128B-Aligned Split NVFP4A on GPU in %.1f ms\n", n_rep, ms);
@@ -1040,7 +1044,7 @@ public:
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             }
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -1099,7 +1103,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
@@ -1124,7 +1128,7 @@ public:
             [enc setBytes:&nb length:4 atIndex:4];
             [enc dispatchThreads:MTLSizeMake(nb, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
         }
         double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
         printf("  Quantized Target LM Head -> Q2_S16 (3.00 bpw, 214 MB) on GPU in %.1f ms\n", ms);
@@ -1255,7 +1259,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         double fms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tf0).count();
@@ -1290,7 +1294,7 @@ public:
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
-                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             }
         }
         printf("  Precomputed 28.8 MB SLC folded Markov + Q2_S32 DSpark drafter on GPU in %.1f ms\n", fms);
@@ -1572,7 +1576,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+                if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
         }
 
         out_embeds.resize(uint64_t(N_out) * D);
@@ -1735,6 +1739,18 @@ public:
         [enc dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
+    void encodeGemmQ8_0NaxHalfX(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> wbuf, const TensorRef& W,
+                                id<MTLBuffer> X_h, uint64_t xh_off, id<MTLBuffer> Y, uint64_t y_off,
+                                uint32_t M, uint32_t K, uint32_t B) {
+        GemvParams p{M, K, B};
+        [enc setComputePipelineState:p_gemm_q8_0_nax];
+        [enc setBuffer:wbuf offset:W.offset atIndex:0];
+        [enc setBuffer:X_h offset:xh_off atIndex:1];
+        [enc setBuffer:Y offset:y_off atIndex:2];
+        [enc setBytes:&p length:sizeof(p) atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake((M + 63) / 64, (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
     void encodeGemvBuf(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> wbuf, const TensorRef& W,
                        id<MTLBuffer> X, uint64_t x_off, id<MTLBuffer> Y, uint64_t y_off,
                        uint32_t M, uint32_t K, uint32_t B) {
@@ -1782,6 +1798,11 @@ public:
             }
             return;
         }
+        if (B > MAX_B && W.type == GGML_TYPE_Q8_0) {
+            encodeCastF32ToF16(enc, X, x_off, b_pref_x_h, 0, B * K);
+            encodeGemmQ8_0NaxHalfX(enc, wbuf, W, b_pref_x_h, 0, Y, y_off, M, K, B);
+            return;
+        }
         if (B == 1) {
             id<MTLComputePipelineState> pso = (W.type == GGML_TYPE_Q4_0) ? p_gemv_q4_b1
                                             : (W.type == GGML_TYPE_Q8_0) ? p_gemv_q8_b1 : p_gemv_bf16_b1;
@@ -1814,37 +1835,46 @@ public:
         if (B > MAX_B) {
             uint32_t n_in = (same_qkv && L.is_swa) ? 1u : 3u;
             encodeCastF32ToF16(enc, Xbuf, 0, b_pref_x_h, 0, n_in * B * D);
+            // Q4A weights are addressed by block in the repacked buffers, Q8_0 weights by byte offset in the GGUF.
+            const bool q8_0 = !L.wq.has_q4a;
+            auto wsel = [&](const TensorRef& r) { return q8_0 ? r.offset : r.q4a_blk; };
             QKVPrefillParams qp{};
-            qp.w_blk[0] = L.wq.q4a_blk;    qp.m_rows[0] = H * HD;    qp.x_idx[0] = 0;
-            qp.w_blk[1] = L.wgate.q4a_blk; qp.m_rows[1] = H * HD;    qp.x_idx[1] = 0;
-            qp.w_blk[2] = L.wrel.q4a_blk;  qp.m_rows[2] = H * D_REL; qp.x_idx[2] = 0;
-            qp.w_blk[3] = L.wk.q4a_blk;    qp.m_rows[3] = HKV * HD;  qp.x_idx[3] = same_qkv ? 0 : 1;
-            qp.w_blk[4] = L.wv.q4a_blk;    qp.m_rows[4] = HKV * HD;  qp.x_idx[4] = same_qkv ? 0 : 2;
+            qp.w_blk[0] = wsel(L.wq);    qp.m_rows[0] = H * HD;    qp.x_idx[0] = 0;
+            qp.w_blk[1] = wsel(L.wgate); qp.m_rows[1] = H * HD;    qp.x_idx[1] = 0;
+            qp.w_blk[2] = wsel(L.wrel);  qp.m_rows[2] = H * D_REL; qp.x_idx[2] = 0;
+            qp.w_blk[3] = wsel(L.wk);    qp.m_rows[3] = HKV * HD;  qp.x_idx[3] = same_qkv ? 0 : 1;
+            qp.w_blk[4] = wsel(L.wv);    qp.m_rows[4] = HKV * HD;  qp.x_idx[4] = same_qkv ? 0 : 2;
             if (L.is_swa) {
-                qp.w_blk[5] = L.wsink.q4a_blk; qp.m_rows[5] = H; qp.x_idx[5] = 0;
+                qp.w_blk[5] = wsel(L.wsink); qp.m_rows[5] = H; qp.x_idx[5] = 0;
                 qp.n_mats = 6;
             } else {
-                qp.w_blk[5] = L.k_conv_proj.q4a_blk; qp.m_rows[5] = HKV * 4; qp.x_idx[5] = 1;
-                qp.w_blk[6] = L.v_conv_proj.q4a_blk; qp.m_rows[6] = HKV * 4; qp.x_idx[6] = 2;
-                qp.w_blk[7] = L.wsink.q4a_blk;       qp.m_rows[7] = H;       qp.x_idx[7] = 0;
+                qp.w_blk[5] = wsel(L.k_conv_proj); qp.m_rows[5] = HKV * 4; qp.x_idx[5] = 1;
+                qp.w_blk[6] = wsel(L.v_conv_proj); qp.m_rows[6] = HKV * 4; qp.x_idx[6] = 2;
+                qp.w_blk[7] = wsel(L.wsink);       qp.m_rows[7] = H;       qp.x_idx[7] = 0;
                 qp.n_mats = 8;
             }
             qp.tile_start[0] = 0;
             for (uint32_t m = 0; m < qp.n_mats; ++m) qp.tile_start[m + 1] = qp.tile_start[m] + (qp.m_rows[m] + 63) / 64;
             qp.K = D; qp.B = B;
-            [enc setComputePipelineState:p_fused_qkv_q4a_nax];
-            [enc setBuffer:q4aQsBuf offset:0 atIndex:0];
-            [enc setBuffer:q4aDBuf  offset:0 atIndex:1];
-            [enc setBuffer:b_pref_x_h offset:0 atIndex:2];
-            [enc setBuffer:b_q offset:0 atIndex:3];
-            [enc setBuffer:b_gate offset:0 atIndex:4];
-            [enc setBuffer:b_r offset:0 atIndex:5];
-            [enc setBuffer:b_k offset:0 atIndex:6];
-            [enc setBuffer:b_v offset:0 atIndex:7];
-            [enc setBuffer:(L.is_swa ? b_sink : b_dyn_k) offset:0 atIndex:8];
-            [enc setBuffer:(L.is_swa ? b_dummy : b_dyn_v) offset:0 atIndex:9];
-            [enc setBuffer:(L.is_swa ? b_dummy : b_sink) offset:0 atIndex:10];
-            [enc setBytes:&qp length:sizeof(qp) atIndex:11];
+            uint32_t at = 0;
+            if (q8_0) {
+                [enc setComputePipelineState:p_fused_qkv_q8_0_nax];
+                [enc setBuffer:weightsBuf offset:0 atIndex:at++];
+            } else {
+                [enc setComputePipelineState:p_fused_qkv_q4a_nax];
+                [enc setBuffer:q4aQsBuf offset:0 atIndex:at++];
+                [enc setBuffer:q4aDBuf  offset:0 atIndex:at++];
+            }
+            [enc setBuffer:b_pref_x_h offset:0 atIndex:at++];
+            [enc setBuffer:b_q offset:0 atIndex:at++];
+            [enc setBuffer:b_gate offset:0 atIndex:at++];
+            [enc setBuffer:b_r offset:0 atIndex:at++];
+            [enc setBuffer:b_k offset:0 atIndex:at++];
+            [enc setBuffer:b_v offset:0 atIndex:at++];
+            [enc setBuffer:(L.is_swa ? b_sink : b_dyn_k) offset:0 atIndex:at++];
+            [enc setBuffer:(L.is_swa ? b_dummy : b_dyn_v) offset:0 atIndex:at++];
+            [enc setBuffer:(L.is_swa ? b_dummy : b_sink) offset:0 atIndex:at++];
+            [enc setBytes:&qp length:sizeof(qp) atIndex:at];
             [enc dispatchThreadgroups:MTLSizeMake(qp.tile_start[qp.n_mats], (B + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             return;
         }
@@ -2815,7 +2845,7 @@ public:
     }
 
     uint32_t effectivePrefChunk() const {
-        bool ok = (cfg_pref_chunk > MAX_B) && layers[0].has_nvfp4a && layers[0].wq.has_q4a &&
+        bool ok = (cfg_pref_chunk > MAX_B) && layers[0].has_nvfp4a && (layers[0].wq.has_q4a || layers[0].wq.type == GGML_TYPE_Q8_0) &&
                   !layers[0].wq.has_q2 && !layers[0].has_moe_q2 && layers[0].moe_vq_mode == 0;
         return ok ? std::min<uint32_t>(cfg_pref_chunk, PREF_MAX_B) : MAX_B;
     }
@@ -2967,6 +2997,8 @@ public:
                         [enc setBuffer:b_ffn_x offset:last_x_off atIndex:1];
                         [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
                         [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&b1 length:4 atIndex:6];
+                        SampleParams sp{cfg_inv_temp, cfg_seed, cur_pos + B - 1, 0};
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                         [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     }
                     [enc setComputePipelineState:p_argmax2];
@@ -3000,6 +3032,8 @@ public:
                     [enc setBuffer:b_ffn_x offset:0 atIndex:1];
                     [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
                     [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&b_val length:4 atIndex:6];
+                    SampleParams sp{cfg_inv_temp, cfg_seed, cur_pos, branch_b_start};
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 } else {
                     id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_fc_q4[B]
@@ -3009,6 +3043,8 @@ public:
                     [enc setBuffer:b_ffn_x offset:0 atIndex:1];
                     [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
                     [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5];
+                    SampleParams sp{cfg_inv_temp, cfg_seed, cur_pos, branch_b_start};
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
 
@@ -3059,7 +3095,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         cur_pos += B;
@@ -3423,7 +3459,7 @@ public:
             [enc endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String ?: "unknown Metal command buffer error");
             last_gpu_ms = (cb.GPUEndTime - cb.GPUStartTime) * 1000.0;
         }
         if (draft_k > 0 && out_drafts) {
@@ -3734,6 +3770,8 @@ public:
                 [enc setBuffer:weightsBuf offset:output_w.offset atIndex:0]; [enc setBuffer:b_ffn_x offset:0 atIndex:1];
                 [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
                 [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5]; [enc setBytes:&bv length:4 atIndex:6];
+                SampleParams sp{};
+                [enc setBytes:&sp length:sizeof(sp) atIndex:7];
                 [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 id<MTLComputePipelineState> lm_pso = (output_w.type == GGML_TYPE_Q4_0) ? p_lm_fc_q4[B] : (output_w.type == GGML_TYPE_Q8_0) ? p_lm_fc_q8[B] : p_lm_fc_bf16[B];
@@ -3741,6 +3779,8 @@ public:
                 [enc setBuffer:weightsBuf offset:output_w.offset atIndex:0]; [enc setBuffer:b_ffn_x offset:0 atIndex:1];
                 [enc setBuffer:b_pval offset:0 atIndex:2]; [enc setBuffer:b_pid offset:0 atIndex:3];
                 [enc setBytes:&v_val length:4 atIndex:4]; [enc setBytes:&d_val length:4 atIndex:5];
+                SampleParams sp{};
+                [enc setBytes:&sp length:sizeof(sp) atIndex:6];
                 [enc dispatchThreadgroups:MTLSizeMake(n_tgs, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             }
         });
@@ -4200,10 +4240,11 @@ public:
 
     std::vector<float> last_vis_embeds;
 
-    // Switches the LM-head argmax to Gumbel-max sampling at `temperature` (0: greedy). Q4A output head only.
+    // Switches the LM-head argmax to Gumbel-max sampling at `temperature` (0: greedy). Q4A or Q8_0 output head.
     void setSampling(float temperature, uint32_t seed) {
-        if (temperature > 0.0f && (!output_w.has_q4a || cfg_lm_q2))
-            throw std::runtime_error("temperature sampling needs the Q4A output head (Q4_0 output.weight, no --lm-q2)");
+        const bool samplable_head = output_w.has_q4a || output_w.type == GGML_TYPE_Q8_0;
+        if (temperature > 0.0f && (!samplable_head || cfg_lm_q2))
+            throw std::runtime_error("temperature sampling needs a Q4_0 or Q8_0 output head and no --lm-q2");
         cfg_inv_temp = temperature > 0.0f ? 1.0f / temperature : 0.0f;
         cfg_seed = seed;
     }
